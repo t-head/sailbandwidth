@@ -60,6 +60,16 @@ void JsonOutput::addTestcaseResults(const PeerValueMatrix<double> &matrix, const
     unsigned int size = m_root[SBW_TITLE][SBW_TESTCASES].size();
     Json::Value &testcase = m_root[SBW_TITLE][SBW_TESTCASES][size-1];
 
+    // Legacy JSON appends all bidirectional matrix rows to a single array.
+    if (!matrix.dataFlow.empty()) {
+        Json::Value block;
+        block["key"] = matrix.key;
+        block["data_flow"] = matrix.dataFlow;
+        block["first_row"] = testcase[SBW_BW_MATRIX].size();
+        block["row_count"] = matrix.m_rows;
+        testcase["matrix_layout"].append(block);
+    }
+
     double maxVal = std::numeric_limits<double>::lowest();
     double minVal = std::numeric_limits<double>::max();
     double sum = 0;
@@ -164,6 +174,14 @@ void JsonOutput::recordError(const std::vector<std::string> &errorParts) {
 
 void JsonOutput::recordWarning(const std::string &warning) {
     m_root[SBW_TITLE][SBW_WARNING].append(warning);
+}
+
+void JsonOutput::recordPhaseDiagnostics(const std::string &message) {
+    if (!shouldOutput || message.empty()) return;
+    Json::Value &testcases = m_root[SBW_TITLE][SBW_TESTCASES];
+    if (testcases.isArray() && !testcases.empty()) {
+        testcases[testcases.size() - 1]["phase_diagnostics"].append(message);
+    }
 }
 
 void JsonOutput::addVersionInfo() {

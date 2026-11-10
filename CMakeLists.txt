@@ -120,6 +120,11 @@ target_link_libraries(sailbandwidth PRIVATE
 )
 
 if (MULTINODE)
+    target_sources(sailbandwidth PRIVATE
+        src/multinode_pairs/pair_schedule.cpp
+        src/multinode_pairs/pair_sample.cpp
+        src/multinode_pairs/pair_batch.cpp
+    )
     # hgcc is not fully compatible with CMake; link MPI manually instead of find_package(MPI)
     execute_process(COMMAND mpicc --showme:incdirs
             OUTPUT_VARIABLE MPI_INC_DIRS OUTPUT_STRIP_TRAILING_WHITESPACE)

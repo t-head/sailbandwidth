@@ -20,6 +20,8 @@
 #define MULTINODE_MEMCPY_H_
 #ifdef MULTINODE
 
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "memcpy.h"
 
 std::vector<std::pair<int, int>> generateTestPairs(int worldSize, long long targetNumPairs = -1);
+bool rankDevicesAreDistinct();
 
 class MultinodeMemoryAllocation {
  protected:
@@ -40,20 +43,30 @@ class MultinodeMemoryAllocation {
     HGresult streamSynchronizeWrapper(HGstream stream) const;
 };
 
-// Class responsible for allocating memory that is shareable on an ICNLink system, following RAII principles
-// Constructor takes as parameters:
-// - bufferSize: size of requested allocation
-// - MPI_rank: node on which the allocation physically resides.
-//      All other nodes will have this allocation mapped and accessible remotely.
-class MultinodeMemoryAllocationUnicast : public MultinodeMemoryAllocation {
- private:
-    HGmemGenericAllocationHandle handle = {};
-    HGmemFabricHandle fh = {};
-    HGmemAllocationHandleType handleType = {};
-    HGmemAllocationProp prop = {};
-    HGmemAccessDesc desc = {};
-    size_t roundedUpAllocationSize;
+// Each instance owns one local fabric mapping. MPI ordering belongs to its caller.
+class FabricAllocation {
+    HGmemGenericAllocationHandle handle{};
+    HGdeviceptr address = 0;
+    size_t allocationSize = 0;
+    bool hasHandle = false;
 
+ public:
+    struct Export {
+        HGmemFabricHandle fabric{};
+        size_t bytes = 0;
+    };
+    FabricAllocation() = default;
+    FabricAllocation(const FabricAllocation &) = delete;
+    FabricAllocation &operator=(const FabricAllocation &) = delete;
+    ~FabricAllocation();
+    void createExport(size_t size, Export &ownerExport);
+    void mapExport(const Export &ownerExport);
+    void *getBuffer() const { return reinterpret_cast<void*>(address); }
+};
+
+// Legacy collective allocation. Every rank maps the owner's export.
+class MultinodeMemoryAllocationUnicast : public MultinodeMemoryAllocation {
+    FabricAllocation allocation;
  public:
     MultinodeMemoryAllocationUnicast(size_t bufferSize, int MPI_rank);
     ~MultinodeMemoryAllocationUnicast();
@@ -128,27 +141,29 @@ class MultinodeDeviceBufferLocal : public MultinodeDeviceBuffer {
 
 class NodeHelperMulti : public NodeHelper {
  private:
-    int rankOfFirstMemcpy;
+    std::optional<MultinodeMemoryAllocationUnicast> blockingVarDeviceAllocation;
 
-    // streamBlocker
-    volatile int* blockingVarHost;
-    volatile int* blockingVarDevice;
-    MultinodeMemoryAllocationUnicast blockingVarDeviceAllocation;
+ protected:
+    // A helper that skips the shared latch supplies its own host latch for release.
+    explicit NodeHelperMulti(bool allocateSharedLatch);
+    int rankOfFirstMemcpy = -1;
+    volatile int *blockingVarHost = nullptr;
+
  public:
     NodeHelperMulti();
-    ~NodeHelperMulti();
-    MemcpyDispatchInfo dispatchMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, P2PType p2pType, ContextPreference ctxPreference);
-    double calculateTotalBandwidth(double totalTime, double totalSize, size_t loopCount);
-    double calculateSumBandwidth(std::vector<PerformanceStatistic> &bandwidthStats);
-    double calculateFirstBandwidth(std::vector<PerformanceStatistic> &bandwidthStats);
-    std::vector<double> calculateVectorBandwidth(std::vector<double> &results, std::vector<int> originalRanks);
-    void synchronizeProcess();
-    HGresult streamSynchronizeWrapper(HGstream stream) const;
+    ~NodeHelperMulti() override;
+    MemcpyDispatchInfo dispatchMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, P2PType p2pType, ContextPreference ctxPreference) override;
+    double calculateTotalBandwidth(double totalTime, double totalSize, size_t loopCount) override;
+    double calculateSumBandwidth(std::vector<PerformanceStatistic> &bandwidthStats) override;
+    double calculateFirstBandwidth(std::vector<PerformanceStatistic> &bandwidthStats) override;
+    std::vector<double> calculateVectorBandwidth(std::vector<double> &results, std::vector<int> originalRanks) override;
+    void synchronizeProcess() override;
+    HGresult streamSynchronizeWrapper(HGstream stream) const override;
 
     // stream blocking functions
-    void streamBlockerReset();
-    void streamBlockerRelease();
-    void streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream);
+    void streamBlockerReset() override;
+    void streamBlockerRelease() override;
+    void streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream) override;
 };
 
 #endif  // MULTINODE

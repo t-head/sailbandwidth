@@ -232,6 +232,7 @@ void Output::setTestcaseStatusAndAddIfNeeded(const std::string &name, const std:
 }
 
 void Output::addTestcaseResults(const PeerValueMatrix<double> &bandwidthValues, const std::string &description) {
+    if (!bandwidthValues.dataFlow.empty()) OUTPUT << "Data flow: " << bandwidthValues.dataFlow << std::endl;
     OUTPUT << description << std::endl;
     OUTPUT << std::fixed << std::setprecision(2) << bandwidthValues << std::endl;
 }
@@ -244,6 +245,7 @@ void Output::displayUtilizationRatioMatrix(const PeerValueMatrix<double> &bandwi
         PeerValueMatrix<double> bandwidthURValues(bandwidthValues.m_rows,
                                                   bandwidthValues.m_columns,
                                                   bandwidthValues.key);
+        bandwidthURValues.dataFlow = bandwidthValues.dataFlow;
         if (computeUR(bandwidthValues, bandwidthURValues, isMultiTest)) {
             Output::addTestcaseResults(bandwidthURValues, prefix + suffix);
         } else {
@@ -266,7 +268,16 @@ void Output::recordWarning(const std::string &warning) {
     OUTPUT << warning << std::endl;
 }
 
+void Output::recordPhaseDiagnostics(const std::string &message) {
+    if (OUTPUT.controlVariable && !gSettings.isPerfOutput()) std::cout << message << std::flush;
+}
+
 void RecordError(const std::stringstream &errmsg) {
+#ifdef MULTINODE
+    if (worldRank != 0 && gSettings.isJsonOutput()) {
+        std::cerr << errmsg.str() << std::flush;
+    }
+#endif
     output->recordError(errmsg.str());
 }
 
