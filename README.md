@@ -21,7 +21,8 @@ sailbandwidth organizes measurements around the following transfer patterns:
 | All-to-one / one-to-all | All peers transferring with one device at once (N:1), or one device with all peers at once (1:N) |
 | Latency | Pointer-chase latency for host–device and device–device access |
 
-The H2D, D2H and D2D patterns measure one pair at a time, so each transfer runs without contention.
+H2D, D2H and D2D measure one pair at a time by default. Multinode CE/SM D2D tests can
+overlap independent pairs with the [concurrent pair schedule](#concurrent-pair-schedule).
 The all-to-one and one-to-all patterns instead run their copies concurrently and report the
 aggregate bandwidth at the device under test, which exposes link contention.
 
@@ -119,6 +120,8 @@ mpirun -np 2 ./build/sailbandwidth -p multinode           # run all testcases wi
 mpirun -np 2 ./build/sailbandwidth -l                     # MPI build: list testcases, including multinode
 ```
 
+Failed tests and invalid selectors return a nonzero exit status. Waived tests alone return zero.
+
 ### General options
 
 The following are commonly used runtime options. Run `./build/sailbandwidth -h` for all public
@@ -134,12 +137,13 @@ options; additional advanced options are defined in
 | `-t, --testcase <id>` | – | Run specific testcase(s), by name or index |
 | `-p, --testcasePrefixes <prefix>` | – | Run testcases matching a prefix |
 | `-v, --verbose` | off | Verbose output |
-| `-s, --skipVerification` | off | Skip data verification after each copy |
+| `-s, --skipVerification` | off | Skip data verification, including preparation checks in multinode pair tests |
 | `-d, --disableAffinity` | off | Disable automatic CPU affinity control |
 | `-i, --testSamples <n>` | 3 | Benchmark iterations per testcase |
 | `-m, --useMean` | off | Report the mean instead of the median |
 | `-H, --useHugePages` | off | Request Transparent Huge Pages for host transfer buffers |
-| `-P, --targetNumPairs <n>` | -1 | Target number of rank pairs sampled for multinode device-to-device pair tests; `-1` tests all pairs. Pairs run in rank order when omitted, or shuffled order when explicitly specified |
+| `-P, --targetNumPairs <n>` | -1 | [Select how many rank pairs to test](#pair-sampling-for-multinode-tests) |
+| `--maxConcurrentPairs <N>` | -1 | [Limit how many rank pairs run at once](#concurrent-pair-schedule) |
 | `-F, --format <format>` | text | Output format: text, json, or perf |
 | `--pair <UUID0> <UUID1>` | – | Select two PPUs by UUID for pairwise device-to-device tests; bind the two ranks in MPI mode |
 
@@ -184,18 +188,21 @@ The following are the most commonly used options controlling PPU-specific copy b
 | Option | Default | Description |
 |---|---|---|
 | `--nBlocks <n>` | -1 (auto) | Block count for the SM bulk-copy kernel |
-| `--nThreads <n>` | -1 (auto) | Thread count for the SM bulk-copy kernel |
+| `--nThreads <n>` | -1 (auto) | Threads per block. Explicit SM bulk copies require a multiple of 32 within the device limits |
 | `--displayUR` | off | Print bandwidth utilization-ratio matrices for D2D testcases |
 | `--enableSplitSizeReadOptimize` | on | Split CE read commands across ICN links in single-node and multinode device-to-device tests (including bidirectional), `all_to_one_read_ce`, and `one_to_all_read_ce` |
 
+Set both dimensions to customize SM copies. If either is `-1`, both are chosen automatically.
+
 ### Data verification and fault injection
 
-By default, the final buffer contents are verified after each sample's copy iterations complete;
-use `--skipVerification` to disable this. On a
-verification failure the run prints an aligned report that identifies the affected transfer —
+By default, each sample verifies the final buffer contents after its copy iterations.
+Use `--skipVerification` to disable verification. A mismatch report identifies the affected transfer —
 including each endpoint's host, rank and PCI BDF and the first bad offset — and, when both endpoints
 are locally readable, distinguishes whether the observed mismatch was already present in the source
-or appeared during the transfer. It also writes a dump of the mismatching values and aborts.
+or appeared during the transfer. Multinode CE/SM pair tests report the failing stage, write a
+dump per affected endpoint and mark the remaining tests `Skipped`. Other tests write a dump
+and abort on a mismatch.
 
 The check fills the source buffer with the pattern the destination should end up with, and pre-fills
 the destination with a different marker. Afterwards a word still holding the marker is consistent
@@ -216,8 +223,8 @@ fault the same way):
 When the original source cannot be read independently — for example, because it is also the verified
 buffer in a split-warp copy, has no local mapping, or is owned by another process — the report drops
 the source/transfer split and shows only the top-level comparison of the received value (`actual`)
-against the expected value. To attribute a multinode failure, re-run the same pair on one machine
-with a single-process device-to-device testcase.
+against the expected value. Multinode pair reports identify the first failing verification stage
+and the endpoint where the mismatch was observed.
 
 `flipped bits ever` is the union of the wrong bits over all bad values, `always` their intersection,
 so they tell you whether the failures share a bit position — not how often that bit fails. Read them
@@ -230,7 +237,7 @@ The following environment variables assist link fault diagnosis:
 
 | Variable | Description |
 |---|---|
-| `SAILBW_VERIFY=<srcId>,<dstId>` | Deliberately corrupt the matching link to exercise the failure path. Ids are device ordinals (single-node) or MPI ranks (multinode; forward with `mpirun -x`). |
+| `SAILBW_VERIFY=<srcId>,<dstId>[;<srcId>,<dstId>...]` | Inject post-copy faults on matching directions, e.g. `'0,1;2,3'`. Use device IDs locally or MPI ranks with `mpirun -x SAILBW_VERIFY`. One trailing `;` is allowed. Malformed lists fail at startup. |
 | `SAILBW_DUMP_PATH=<dir>` | Directory for the human-readable dump of mismatching values. The dump is written on every verification failure whether or not this is set; it defaults to the current directory. Each rank writes to its own node, so point this at a shared directory to collect all dumps. |
 | `SAILBW_DUMP_SIZE=<N\|ALL>` | Number of bad values to dump (default 100; `ALL` dumps every mismatch). |
 
@@ -268,6 +275,7 @@ Example output from two Zhenwu M890 nodes with eight PPUs per node (16 MPI proce
 
 ```text
 Running multinode_device_to_device_memcpy_write_ce.
+Data flow: row -> column
 memcpy CE PPU(row) <- PPU(column) bandwidth (GB/s)
            0         1         2         3         4         5         6         7         8         9        10        11        12        13        14        15
  0       N/A    384.14    384.19    384.17    384.29    384.29    384.30    384.29    384.16    384.15    384.16    384.16    384.16    384.14    384.15    384.16
@@ -304,7 +312,7 @@ Use `-P, --targetNumPairs` to limit the number of rank pairs tested in multinode
 | Value | Behavior |
 |---|---|
 | `-1` (default) | Test all N × (N − 1) directed pairs for N ranks |
-| `0` | Skip all pair transfers |
+| `0` | Skip sequential pair transfers. Concurrent pair tests require a nonempty selection |
 | `<N>` | Test N pairs; N must not exceed the total number of pairs |
 
 For example, to run a multinode bandwidth test on a system with 2 nodes and 8 PPUs per node (16 PPUs total), selecting 8 PPU pairs, use the following command:
@@ -418,6 +426,7 @@ Example output (`multinode_device_to_device_memcpy_write_ce`, bandwidth in GB/s;
 
 ```
 Running multinode_device_to_device_memcpy_write_ce.
+Data flow: row -> column
 memcpy CE PPU(row) <- PPU(column) bandwidth (GB/s)
            0         1
  0       N/A    384.11
@@ -427,6 +436,45 @@ SUM multinode_device_to_device_memcpy_write_ce 768.24
 
 COEFFICIENT_OF_VARIATION multinode_device_to_device_memcpy_write_ce 0.00
 ```
+
+## Concurrent Pair Schedule
+
+Use `--maxConcurrentPairs` for multinode CE/SM D2D tests on independent links in one ICN domain.
+Use one rank per PPU and pass the same arguments to all ranks. Concurrent runs require
+fabric handles and mapped host memory.
+
+```bash
+# Scan all pairs on two nodes with eight PPUs each.
+mpirun -np 16 -npernode 8 --hostfile host.cfg ./build/sailbandwidth \
+  -p multinode_device_to_device_memcpy multinode_device_to_device_bidirectional_memcpy \
+  --maxConcurrentPairs 0 -F json > results.json
+
+# Sample 20 pairs, at most four at a time.
+mpirun -np 16 -npernode 8 --hostfile host.cfg ./build/sailbandwidth \
+  -t multinode_device_to_device_memcpy_read_ce -P 20 --maxConcurrentPairs 4
+```
+
+| `--maxConcurrentPairs` | Behavior |
+|---|---|
+| `-1` or omitted | Run pairs sequentially. |
+| `0` | Run as many independent pairs as possible, up to 8 on 16 ranks. |
+| Positive `N` | Requires at least two MPI ranks. Run at most `N` pairs at once, up to `floor(ranks / 2)`. |
+
+Each batch (phase) uses a rank at most once. A bidirectional pair counts once.
+Use `1` to run the phase schedule one pair at a time. Use `-P` to limit the total
+number of pairs. In sequential mode, omitting `-P` preserves rank order and `-P -1` shuffles it.
+
+Read the `Data flow` line in text or `matrix_layout[].data_flow` in JSON.
+Text parsers using fixed line offsets should allow for the extra line.
+
+| Matrix | Data flow | Cell `[3][12]` |
+|---|---|---|
+| Read, Read1, Write2 | Column → row | 12 → 3 |
+| Write, Write1, Read2 | Row → column | 3 → 12 |
+| Total | Sum of both directions | 12 → 3 plus 3 → 12 |
+
+Add `-v` for phase details in text or JSON (`phase_diagnostics`). On a verification failure,
+rank 0 reports the affected transfers, marks remaining tests `Skipped` and exits nonzero.
 
 ## Copyright
 

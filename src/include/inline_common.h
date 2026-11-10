@@ -26,6 +26,7 @@ template <class T> struct PeerValueMatrix {
     std::vector<std::optional <T>> m_matrix;
     int m_rows, m_columns;
     std::string key;
+    std::string dataFlow;
     std::vector<std::string> column_labels;
     std::vector<std::string> row_labels;
     bool pFormatter;

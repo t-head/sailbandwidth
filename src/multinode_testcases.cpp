@@ -20,6 +20,7 @@
 #include "memcpy.h"
 #include "output.h"
 #ifdef MULTINODE
+#include <cstdlib>
 #include <mpi.h>
 #include "multinode_memcpy.h"
 
@@ -40,6 +41,33 @@ int getMultinodeReadCeSplitCount() {
     ASSERT(MPI_Bcast(&splitCount, 1, MPI_INT, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
     return splitCount;
 }
+}  // namespace
+
+FilterResult Testcase::filterFabricHandle() {
+    HGmemAllocationProp prop = {};
+    prop.type = HG_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = localDevice;
+    prop.requestedHandleTypes = HG_MEM_HANDLE_TYPE_FABRIC;
+    size_t granularity = 0;
+    const HGresult status = hgMemGetAllocationGranularity(&granularity, &prop, HG_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+    if (status != HGGC_ERROR_INVALID_VALUE && status != HGGC_ERROR_NOT_SUPPORTED) HG_ASSERT(status);
+    int supported = status == HGGC_SUCCESS;
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &supported, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+    return supported ? FilterResult::pass() : FilterResult::waive("requires fabric memory handle support on every MPI rank");
+}
+
+FilterResult Testcase::filterDevicePairFabric() {
+    if (gSettings.targetNumPairs == 0) return FilterResult::pass();
+    auto fabric = filterFabricHandle();
+    if (!fabric || !gSettings.isConcurrentPairSchedule()) return fabric;
+
+    HGdevice device;
+    int canMapHost = 0;
+    HG_ASSERT(hgDeviceGet(&device, localDevice));
+    HG_ASSERT(hgDeviceGetAttribute(&canMapHost, HG_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, device));
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &canMapHost, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+    return canMapHost ? FilterResult::pass() : FilterResult::waive("requires mapped host memory on every MPI rank");
 }
 
 // ============================================================================
@@ -53,10 +81,10 @@ MultinodeDeviceToDeviceTransfer::MultinodeDeviceToDeviceTransfer(CopyInitiator i
 FilterResult MultinodeDeviceToDeviceTransfer::filter() {
     auto r = Testcase::filterHasMultiplePPUsMultinode();
     if (!r) return r;
-    if (initiator_ == CopyInitiator::TMA) {
+    if (supportedPairSchedule() == PairScheduleMode::Sequential) {
         return Testcase::filterSupportsTMA();
     }
-    return FilterResult::pass();
+    return filterDevicePairFabric();
 }
 
 ContextPreference MultinodeDeviceToDeviceTransfer::getContextPreference() const {
@@ -72,40 +100,20 @@ void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long
     if (splitSizes.empty()) return;
 
     PeerValueMatrix<double> bandwidthValues(worldSize, worldSize, key);
-    MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(),
-                                   new NodeHelperMulti(), getContextPreference(),
-                                   splitSizes.size() > 1 ? MemcpyOperation::TOTAL_BW : MemcpyOperation::USE_FIRST_BW);
-
-    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
-        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
-    }
-
-    auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
-
-    for (const auto& pair : pairs) {
-        int srcDeviceId = pair.first;
-        int peerDeviceId = pair.second;
-
-        std::vector<std::unique_ptr<MultinodeDeviceBufferUnicast>> buffers;
-        std::vector<const MemcpyBuffer*> srcNodes, peerNodes;
-        for (auto splitSize : splitSizes) {
-            auto srcNode = std::make_unique<MultinodeDeviceBufferUnicast>(splitSize, srcDeviceId);
-            auto peerNode = std::make_unique<MultinodeDeviceBufferUnicast>(splitSize, peerDeviceId);
-            if (accessType_ == AccessType::Read) {
-                // The destination owns the read execution context.
-                srcNodes.push_back(peerNode.get());
-                peerNodes.push_back(srcNode.get());
-            } else {
-                srcNodes.push_back(srcNode.get());
-                peerNodes.push_back(peerNode.get());
-            }
-            buffers.push_back(std::move(srcNode));
-            buffers.push_back(std::move(peerNode));
+    const bool isRead = accessType_ == AccessType::Read;
+    if (supportedPairSchedule() == PairScheduleMode::Sequential) {
+        MemcpyOperation op(loopCount, createMemcpyInitiator(), new NodeHelperMulti(), getContextPreference());
+        for (const auto &pair : generateTestPairs(worldSize, gSettings.targetNumPairs)) {
+            MultinodeDeviceBufferUnicast row(size, pair.first), col(size, pair.second);
+            bandwidthValues.value(pair.first, pair.second) = isRead ? op.doMemcpy(col, row) : op.doMemcpy(row, col);
         }
-        bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(srcNodes, peerNodes);
+        recordStability(bandwidthValues, op);
+    } else if (gSettings.isConcurrentPairSchedule()) {
+        runConcurrentPairs(splitSizes, loopCount, isRead, bandwidthValues);
+    } else if (gSettings.targetNumPairs != 0) {
+        runSequentialPairs(splitSizes, loopCount, isRead, bandwidthValues);
     }
-
-    recordStability(bandwidthValues, memcpyInstance);
+    bandwidthValues.dataFlow = isRead ? "column -> row" : "row -> column";
     std::string label = buildOutputLabel();
     output->addTestcaseResults(bandwidthValues, label);
     output->displayUtilizationRatioMatrix(bandwidthValues, true, label.substr(0, label.find(" bandwidth (GB/s)")),
@@ -171,10 +179,10 @@ MultinodeDeviceToDeviceBidirTransfer::MultinodeDeviceToDeviceBidirTransfer(CopyI
 FilterResult MultinodeDeviceToDeviceBidirTransfer::filter() {
     auto r = Testcase::filterHasMultiplePPUsMultinode();
     if (!r) return r;
-    if (initiator_ == CopyInitiator::TMA) {
+    if (supportedPairSchedule() == PairScheduleMode::Sequential) {
         return Testcase::filterSupportsTMA();
     }
-    return FilterResult::pass();
+    return filterDevicePairFabric();
 }
 
 ContextPreference MultinodeDeviceToDeviceBidirTransfer::getContextPreference() const {
@@ -189,59 +197,39 @@ void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned
         : std::vector<unsigned long long>{size};
     if (splitSizes.empty()) return;
 
-    std::string suffix = (accessType_ == AccessType::Read) ? "read" : "write";
-    PeerValueMatrix<double> bandwidthValues1(worldSize, worldSize, key + "_" + suffix + "1");
-    PeerValueMatrix<double> bandwidthValues2(worldSize, worldSize, key + "_" + suffix + "2");
-    PeerValueMatrix<double> bandwidthValuesTotal(worldSize, worldSize, key + "_total");
-
-    MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(),
-                                   new NodeHelperMulti(), getContextPreference(),
-                                   MemcpyOperation::VECTOR_BW);
-
-    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
-        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
+    const bool isRead = accessType_ == AccessType::Read;
+    std::string suffix = isRead ? "read" : "write";
+    PeerValueMatrix<double> rowExecutorMatrix(worldSize, worldSize, key + "_" + suffix + "1");
+    PeerValueMatrix<double> columnExecutorMatrix(worldSize, worldSize, key + "_" + suffix + "2");
+    PeerValueMatrix<double> totalBandwidthMatrix(worldSize, worldSize, key + "_total");
+    if (supportedPairSchedule() == PairScheduleMode::Sequential) {
+        MemcpyOperation op(loopCount, createMemcpyInitiator(), new NodeHelperMulti(),
+                           getContextPreference(), MemcpyOperation::VECTOR_BW);
+        auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
+        cachedPairLoop(pairs, rowExecutorMatrix, columnExecutorMatrix, totalBandwidthMatrix,
+            [&](int row, int col) {
+                MultinodeDeviceBufferUnicast row1(size, row), row2(size, row);
+                MultinodeDeviceBufferUnicast col1(size, col), col2(size, col);
+                if (isRead) return op.doMemcpyVector({&col1, &row2}, {&row1, &col2});
+                return op.doMemcpyVector({&row1, &col2}, {&col1, &row2});
+            });
+        recordStability(totalBandwidthMatrix, op);
+    } else if (gSettings.isConcurrentPairSchedule()) {
+        runConcurrentPairs(splitSizes, loopCount, isRead, rowExecutorMatrix, columnExecutorMatrix, totalBandwidthMatrix);
+    } else if (gSettings.targetNumPairs != 0) {
+        runSequentialPairs(splitSizes, loopCount, isRead, rowExecutorMatrix, columnExecutorMatrix, totalBandwidthMatrix);
     }
 
-    auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
-
-    cachedPairLoop(pairs, bandwidthValues1, bandwidthValues2, bandwidthValuesTotal,
-        [&](int srcDeviceId, int peerDeviceId) -> std::vector<double> {
-            std::vector<std::unique_ptr<MultinodeDeviceBufferUnicast>> buffers;
-            std::vector<const MemcpyBuffer*> srcNodes(2 * splitSizes.size());
-            std::vector<const MemcpyBuffer*> peerNodes(2 * splitSizes.size());
-            for (size_t i = 0; i < splitSizes.size(); i++) {
-                auto src1 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], srcDeviceId);
-                auto src2 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], srcDeviceId);
-                auto peer1 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], peerDeviceId);
-                auto peer2 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], peerDeviceId);
-                if (accessType_ == AccessType::Read) {
-                    srcNodes[i] = peer1.get();
-                    peerNodes[i] = src1.get();
-                    srcNodes[splitSizes.size() + i] = src2.get();
-                    peerNodes[splitSizes.size() + i] = peer2.get();
-                } else {
-                    srcNodes[i] = src1.get();
-                    peerNodes[i] = peer1.get();
-                    srcNodes[splitSizes.size() + i] = peer2.get();
-                    peerNodes[splitSizes.size() + i] = src2.get();
-                }
-                buffers.push_back(std::move(src1));
-                buffers.push_back(std::move(src2));
-                buffers.push_back(std::move(peer1));
-                buffers.push_back(std::move(peer2));
-            }
-
-            return memcpyInstance.doMemcpyVector(srcNodes, peerNodes, splitSizes.size());
-        });
-
+    rowExecutorMatrix.dataFlow = isRead ? "column -> row" : "row -> column";
+    columnExecutorMatrix.dataFlow = isRead ? "row -> column" : "column -> row";
+    totalBandwidthMatrix.dataFlow = "row -> column + column -> row";
     std::string suffix1 = (accessType_ == AccessType::Read) ? "Read1" : "Write1";
     std::string suffix2 = (accessType_ == AccessType::Read) ? "Read2" : "Write2";
-    recordStability(bandwidthValuesTotal, memcpyInstance);
-    output->addTestcaseResults(bandwidthValues1, buildOutputLabel(suffix1));
-    output->addTestcaseResults(bandwidthValues2, buildOutputLabel(suffix2));
+    output->addTestcaseResults(rowExecutorMatrix, buildOutputLabel(suffix1));
+    output->addTestcaseResults(columnExecutorMatrix, buildOutputLabel(suffix2));
     std::string totalLabel = buildOutputLabel("Total");
-    output->addTestcaseResults(bandwidthValuesTotal, totalLabel);
-    output->displayUtilizationRatioMatrix(bandwidthValuesTotal, true, totalLabel.substr(0, totalLabel.find(" bandwidth (GB/s)")),
+    output->addTestcaseResults(totalBandwidthMatrix, totalLabel);
+    output->displayUtilizationRatioMatrix(totalBandwidthMatrix, true, totalLabel.substr(0, totalLabel.find(" bandwidth (GB/s)")),
                                           ReadCeUtilizationPlan{static_cast<int>(splitSizes.size()), false});
 }
 

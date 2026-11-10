@@ -206,6 +206,8 @@ class Testcase {
     static FilterResult filterSupportsTMA();
 #ifdef MULTINODE
     static FilterResult filterHasMultiplePPUsMultinode();
+    static FilterResult filterFabricHandle();
+    static FilterResult filterDevicePairFabric();
 #endif
     // helper functions
     void forEachAllToOneBufferPairing(unsigned long long size, MemcpyOperation &memcpyInstance, bool isAllToOne, allToOneOneToAllCallback callback);
@@ -298,6 +300,12 @@ class Testcase {
     std::string testKey();
     std::string testDesc();
 
+    // Strongest supported rank-pair schedule, independent of the command-line setting.
+    virtual PairScheduleMode supportedPairSchedule() const { return PairScheduleMode::None; }
+
+    // Device-to-device SM copies share the bulk kernel's whole-warp launch requirement.
+    virtual bool usesSmDeviceCopy() const { return false; }
+
     // Returns true if the testcase can be run on the current system
     virtual FilterResult filter() {
         return FilterResult::pass();
@@ -360,6 +368,7 @@ class DeviceToDeviceTransfer : public Testcase {
  public:
     DeviceToDeviceTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~DeviceToDeviceTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
@@ -382,6 +391,7 @@ class DeviceToDeviceBidirTransfer : public Testcase {
  public:
     DeviceToDeviceBidirTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~DeviceToDeviceBidirTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
@@ -401,6 +411,7 @@ class DeviceLocalCopyTransfer : public Testcase {
  public:
     explicit DeviceLocalCopyTransfer(CopyInitiator initiator);
     virtual ~DeviceLocalCopyTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
@@ -498,6 +509,7 @@ class AllToOneTransfer : public Testcase {
  public:
     AllToOneTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~AllToOneTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
@@ -518,6 +530,7 @@ class OneToAllTransfer : public Testcase {
  public:
     OneToAllTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~OneToAllTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
@@ -581,10 +594,18 @@ class MultinodeDeviceToDeviceTransfer : public Testcase {
  public:
     MultinodeDeviceToDeviceTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~MultinodeDeviceToDeviceTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
+    PairScheduleMode supportedPairSchedule() const override {
+        return initiator_ == CopyInitiator::TMA ? PairScheduleMode::Sequential : PairScheduleMode::Concurrent;
+    }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
  private:
+    void runConcurrentPairs(const std::vector<unsigned long long> &splitSizes, unsigned long long loopCount, bool isRead,
+                            PeerValueMatrix<double> &bandwidthValues);
+    void runSequentialPairs(const std::vector<unsigned long long> &splitSizes, unsigned long long loopCount, bool isRead,
+                            PeerValueMatrix<double> &bandwidthValues);
     ContextPreference getContextPreference() const;
     MemcpyInitiator* createMemcpyInitiator() const;
     static std::string generateKey(CopyInitiator initiator, AccessType accessType);
@@ -600,10 +621,20 @@ class MultinodeDeviceToDeviceBidirTransfer : public Testcase {
  public:
     MultinodeDeviceToDeviceBidirTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~MultinodeDeviceToDeviceBidirTransfer() {}
+    bool usesSmDeviceCopy() const override { return initiator_ == CopyInitiator::SM; }
+    PairScheduleMode supportedPairSchedule() const override {
+        return initiator_ == CopyInitiator::TMA ? PairScheduleMode::Sequential : PairScheduleMode::Concurrent;
+    }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
  private:
+    void runConcurrentPairs(const std::vector<unsigned long long> &splitSizes, unsigned long long loopCount, bool isRead,
+                            PeerValueMatrix<double> &rowExecutorMatrix, PeerValueMatrix<double> &columnExecutorMatrix,
+                            PeerValueMatrix<double> &totalBandwidthMatrix);
+    void runSequentialPairs(const std::vector<unsigned long long> &splitSizes, unsigned long long loopCount, bool isRead,
+                            PeerValueMatrix<double> &rowExecutorMatrix, PeerValueMatrix<double> &columnExecutorMatrix,
+                            PeerValueMatrix<double> &totalBandwidthMatrix);
     ContextPreference getContextPreference() const;
     MemcpyInitiator* createMemcpyInitiator() const;
     static std::string generateKey(CopyInitiator initiator, AccessType accessType);
@@ -618,8 +649,9 @@ class MultinodeAllToOneWriteSM: public Testcase {
             "\tdevice. Bandwidth is reported as the total inbound bandwidth for each device.\n"
             "\tWrite tests launch a copy from the peer to the target device using the peer's context.") {}
     virtual ~MultinodeAllToOneWriteSM() {}
-    void run(unsigned long long size, unsigned long long loopCount);
-    FilterResult filter() {
+    bool usesSmDeviceCopy() const override { return true; }
+    void run(unsigned long long size, unsigned long long loopCount) override;
+    FilterResult filter() override {
         return Testcase::filterHasMultiplePPUsMultinode();
     }
 };
@@ -631,8 +663,9 @@ class MultinodeAllFromOneReadSM: public Testcase {
             "\tdevice. Bandwidth is reported as the total outbound bandwidth for each device.\n"
             "\tRead tests launch a copy from the target device to the peer using the peer's context.") {}
     virtual ~MultinodeAllFromOneReadSM() {}
-    void run(unsigned long long size, unsigned long long loopCount);
-    FilterResult filter() {
+    bool usesSmDeviceCopy() const override { return true; }
+    void run(unsigned long long size, unsigned long long loopCount) override;
+    FilterResult filter() override {
         return Testcase::filterHasMultiplePPUsMultinode();
     }
 };

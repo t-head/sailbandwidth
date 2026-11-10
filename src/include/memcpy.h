@@ -33,7 +33,7 @@ class MemcpyBuffer {
     MemcpyBuffer(size_t bufferSize);
     virtual ~MemcpyBuffer() {}
     virtual HGdeviceptr getGidBuffer() const { return 0; }
-    HGdeviceptr getBuffer() const;
+    virtual HGdeviceptr getBuffer() const;
     size_t getBufferSize() const;
 
     virtual int getBufferIdx() const = 0;
@@ -142,10 +142,18 @@ class MemcpyDispatchInfo {
     std::vector<HGevent> die1StartFlags;
     std::vector<HGevent> die1StopFlags;
 
+    // Local executor order, shared by streams, events and adjustedCopySizes.
     std::vector<const MemcpyBuffer*> srcBuffers;
     std::vector<const MemcpyBuffer*> dstBuffers;
+    // MPI executor rank for each transfer in the original input order.
     std::vector<int> originalRanks;
     std::vector<size_t> verifyChunkIndices;
+#ifdef MULTINODE
+    // Pair owners use the same global indices even when they launch no local copy.
+    std::vector<const MemcpyBuffer*> allSrcBuffers, allDstBuffers;
+    bool isPeerRead = false;
+#endif
+    size_t copiesPerResult = 1;
     std::vector<size_t> adjustedCopySizes;
     std::vector<HGdeviceptr> verificationBuffers;
     std::vector<size_t> verificationSizes;
@@ -164,6 +172,21 @@ class MemcpyDispatchInfo {
     void elapsedTime(int buffIdx, double *bandwidth, unsigned long long loopCount);
 };
 
+enum class PairScheduleMode { None, Sequential, Concurrent };
+
+// One handler per pair testcase. The copy engine calls it for every sample in
+// every batch, then frees its streams and events before propagating a failure.
+class PairSampleHandler {
+ public:
+    virtual bool isConcurrent() const = 0;
+    virtual std::string preparePairSample(MemcpyDispatchInfo &info, unsigned int sample) = 0;
+    virtual std::string verifyWarmupAndResetDestinations(MemcpyDispatchInfo &info) = 0;
+    virtual void recordInvalidEventTiming(const std::string &message) = 0;
+    virtual std::string finishPairSample(MemcpyDispatchInfo &info, const std::vector<double> &localSampleBandwidths) = 0;
+    [[noreturn]] virtual void throwCoordinatedPairError(const std::string &message) = 0;
+    virtual ~PairSampleHandler() = default;
+};
+
 class NodeHelper {
  public:
     virtual MemcpyDispatchInfo dispatchMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, P2PType p2pType, ContextPreference ctxPreference) = 0;
@@ -179,6 +202,7 @@ class NodeHelper {
     virtual void streamBlockerReset() = 0;
     virtual void streamBlockerRelease() = 0;
     virtual void streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream) = 0;
+    virtual PairSampleHandler *getPairSampleHandler() { return nullptr; }
 
     virtual ~NodeHelper() = default;
 };
@@ -352,6 +376,7 @@ class MemcpyOperation : public MemoryOperation {
             SUM_BW,            // Use the sum of all bandwidths from the simultaneous copy list
             TOTAL_BW,          // Use the total bandwidth of all copies, based on total time and total bytes copied
             VECTOR_BW,         // Return bandwidths of each copy separately
+            PAIR_TOTAL_BW,     // Use one executor-local total interval for one pair's split copies
     };
 
     ContextPreference ctxPreference;

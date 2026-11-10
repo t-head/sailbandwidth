@@ -28,7 +28,10 @@
 // Link-endpoint id: MPI rank in multinode, else device ordinal.
 int verifyLinkId(const MemcpyBuffer* buf);
 
-// SAILBW_VERIFY: corrupt the buffer head if this link is the requested one.
+// Return the cached SAILBW_VERIFY error, or an empty string if unset or valid.
+std::string validateVerificationSpec();
+
+// SAILBW_VERIFY: corrupt the buffer head if this link is one of the requested ones.
 void verifyInjectFaultIfRequested(HGdeviceptr buffer, unsigned long long size, int linkSrcId,
                                   int linkDstId, const std::shared_ptr<NodeHelper>& nodeHelper);
 
@@ -42,5 +45,14 @@ void verifyReportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 void verifyReportPatternFailure(const MemcpyBuffer* owner, HGdeviceptr buffer,
                                 const unsigned int* hostPattern, unsigned long long numElements,
                                 unsigned int numPatternElements, const char* patternName);
+
+enum class ReportStage { Data, Preparation, Warmup, DestinationReset, PostCopy };
+
+#ifdef MULTINODE
+std::string dumpAndFormatPairMismatch(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                                const MemcpyBuffer* verifiedBuf, uint32_t seed, size_t bytes,
+                                const std::string& sampleContext, const std::string& dumpTag,
+                                unsigned long long logicalWordBase, ReportStage stage);
+#endif
 
 #endif  // VERIFY_UTILS_H_

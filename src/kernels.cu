@@ -18,6 +18,9 @@
 
 #include "kernels.cuh"
 #include "memcpy.h"
+#ifdef MULTINODE
+#include "multinode_pairs/pair_pattern.h"
+#endif
 #if 0
 #include <hggc_awbarrier_primitives.h>
 #endif
@@ -70,13 +73,16 @@ union Pack128 {
     setCUMask(dev, reinterpret_cast<const void *>(func<ld_cp, st_cp, rmt>));                            \
     if (blocks == -1 || threads == -1) {                                                                \
         HGGC_ASSERT(hggcOccupancyMaxPotentialBlockSize(&blocks, &threads, func<ld_cp, st_cp, rmt>));    \
-        blocks = (1024 / blocks) * blocks;                                                              \
+        ASSERT(blocks > 0);                                                                             \
+        if (blocks <= 1024) blocks = (1024 / blocks) * blocks;                                          \
         ADJUST_SM_COUNT_FOR_SINGLE_DIE(blocks);                                                         \
     }                                                                                                   \
-    for (int r = 0; r < desc.loopCount; r++) {                                                          \
+    ASSERT(blocks > 0 && threads >= WARP_SIZE && threads % WARP_SIZE == 0);                            \
+    for (unsigned long long r = 0; r < desc.loopCount; r++) {                                           \
         func<ld_cp, st_cp, rmt><<<blocks, threads, 0, stream>>>(                                        \
             (Pack128 *)dst, (Pack128 *)src, desc.copySize / sizeof(Pack128));                           \
-    }
+    }                                                                                                   \
+    HGGC_ASSERT(hggcGetLastError());
 
 #define SWITCH_P2P_BULK_RTM(FUNC, _LD_CP, _ST_CP, rmt)                          \
     if (sm >= 89) {                                                             \
@@ -322,14 +328,14 @@ inline __device__ void remote_store128(Pack128 *p, Pack128 &v) {
 template <int LD_CP, int ST_CP, int RTMD>
 __global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dest,
                                      Pack128 *__restrict__ src,
-                                     int num_elems) {
+                                     size_t num_elems) {
     int warp = threadIdx.x / WARP_SIZE;
     int nwarps_per_block = blockDim.x / WARP_SIZE;
     int bid = blockIdx.x;
     int nblocks = gridDim.x;
-    int loop_size = BULK_V4_ELEM_LEN * nwarps_per_block * nblocks;
+    const size_t loop_size = static_cast<size_t>(BULK_V4_ELEM_LEN) * nwarps_per_block * nblocks;
     Pack128 val;
-    int offset = (bid * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
+    size_t offset = (static_cast<size_t>(bid) * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
     while (offset < num_elems) {
         if (RTMD < 0) {
             bulk_fetch128<LD_CP>(val, src + offset);
@@ -344,14 +350,14 @@ __global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dest,
 template <int LD_CP, int ST_CP, int RTMD>
 __global__ void copyp2p_store_bulk_v4(Pack128 *__restrict__ dest,
                                       Pack128 *__restrict__ src,
-                                      int num_elems) {
+                                      size_t num_elems) {
     int warp = threadIdx.x / WARP_SIZE;
     int nwarps_per_block = blockDim.x / WARP_SIZE;
     int bid = blockIdx.x;
     int nblocks = gridDim.x;
-    int loop_size = BULK_V4_ELEM_LEN * nwarps_per_block * nblocks;
+    const size_t loop_size = static_cast<size_t>(BULK_V4_ELEM_LEN) * nwarps_per_block * nblocks;
     Pack128 val;
-    int offset = (bid * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
+    size_t offset = (static_cast<size_t>(bid) * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
     while (offset < num_elems) {
         bulk_fetch128<LD_CP>(val, src + offset);
         if (RTMD < 0) {
@@ -765,7 +771,9 @@ size_t copyKernel(MemcpyDescriptor &desc) {
             threads = numThreadPerBlock;
         }
 
-        unsigned int totalThreadCount = blocks * threads;
+        const uint64_t gridThreads = static_cast<uint64_t>(blocks) * threads;
+        ASSERT(gridThreads > 0 && gridThreads <= UINT32_MAX);
+        const auto totalThreadCount = static_cast<unsigned int>(gridThreads);
         // adjust size to elements (size is multiple of MB, so no truncation here)
         size_t sizeInElement = desc.copySize / sizeof(uint4);
         // this truncates the copy
@@ -870,11 +878,44 @@ HGresult spinKernel(volatile int *latch, HGstream mainstream, HGstream die0strea
     return HGGC_SUCCESS;
 }
 
-__global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *latch2, const unsigned long long timeoutClocks) {
+__global__ void spinKernelDeviceReportTimeout(volatile int *latch, volatile int *timedOut, const unsigned long long timeoutClocks) {
+    unsigned long long endTime = clock64() + timeoutClocks;
+    while (!*latch) {
+        if (timeoutClocks != ~0ULL && clock64() > endTime) {
+            *timedOut = 1;
+            __threadfence_system();
+            break;
+        }
+    }
+}
+
+HGresult spinKernelReportTimeout(volatile int *latch, volatile int *timedOut, HGstream mainstream, HGstream die0stream, HGstream die1stream, unsigned long long timeoutMs) {
+    int clocksPerMs = 0;
+    HGcontext ctx;
+    HGdevice dev;
+
+    HGstream firstStream = mainstream != nullptr ? mainstream : die0stream;
+    HG_ASSERT(hgStreamGetCtx(firstStream, &ctx));
+    HG_ASSERT(hgCtxGetDevice(&dev));
+    HG_ASSERT(hgDeviceGetAttribute(&clocksPerMs, HG_DEVICE_ATTRIBUTE_CLOCK_RATE, dev));
+    setCUMask(dev, reinterpret_cast<const void *>(spinKernelDeviceReportTimeout));
+
+    const unsigned long long timeoutClocks = clocksPerMs * timeoutMs;
+    spinKernelDeviceReportTimeout<<<1, 1, 0, firstStream>>>(latch, timedOut, timeoutClocks);
+    HGGC_ASSERT(hggcGetLastError());
+    if (mainstream == nullptr && die1stream != nullptr) {
+        spinKernelDeviceReportTimeout<<<1, 1, 0, die1stream>>>(latch, timedOut + 1, timeoutClocks);
+        HGGC_ASSERT(hggcGetLastError());
+    }
+    return HGGC_SUCCESS;
+}
+
+__global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *latch2, const unsigned long long timeoutClocks, volatile int *timedOut) {
     if (latch1) {
         unsigned long long endTime = clock64() + timeoutClocks;
         while (!*latch1) {
             if (timeoutClocks != ~0ULL && clock64() > endTime) {
+                if (timedOut) *timedOut = 1;
                 return;
             }
         }
@@ -885,6 +926,7 @@ __global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *l
     unsigned long long endTime = clock64() + timeoutClocks;
     while (!*latch2) {
         if (timeoutClocks != ~0ULL && clock64() > endTime) {
+            if (timedOut) *timedOut = 1;
             break;
         }
     }
@@ -897,7 +939,8 @@ __global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *l
 // latch2 argument is mandatory. Kernel will spin on it until released.
 // timeoutMs argument applies to each stage separately.
 // However, since each kernel will spin on only one stage, total runtime is still limited by timeoutMs
-HGresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, HGstream mainstream, HGstream die0stream, HGstream die1stream, unsigned long long timeoutMs) {
+HGresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, HGstream mainstream, HGstream die0stream, HGstream die1stream,
+                              volatile int *timedOut, unsigned long long timeoutMs) {
     int clocksPerMs = 0;
     HGcontext ctx;
     HGdevice dev;
@@ -910,22 +953,27 @@ HGresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, HGstre
         HG_ASSERT(hgDeviceGetAttribute(&clocksPerMs, HG_DEVICE_ATTRIBUTE_CLOCK_RATE, dev));
 
         unsigned long long timeoutClocks = clocksPerMs * timeoutMs;
-        spinKernelDeviceMultistage<<<1, 1, 0, die0stream>>>(latch1, latch2, timeoutClocks);
-        spinKernelDeviceMultistage<<<1, 1, 0, die1stream>>>(latch1, latch2, timeoutClocks);
+        spinKernelDeviceMultistage<<<1, 1, 0, die0stream>>>(latch1, latch2, timeoutClocks, timedOut);
+        HGGC_ASSERT(hggcGetLastError());
+        if (die1stream != nullptr) {
+            spinKernelDeviceMultistage<<<1, 1, 0, die1stream>>>(latch1, latch2, timeoutClocks, timedOut ? timedOut + 1 : nullptr);
+            HGGC_ASSERT(hggcGetLastError());
+        }
     } else {
         HG_ASSERT(hgStreamGetCtx(mainstream, &ctx));
         HG_ASSERT(hgCtxGetDevice(&dev));
         HG_ASSERT(hgDeviceGetAttribute(&clocksPerMs, HG_DEVICE_ATTRIBUTE_CLOCK_RATE, dev));
 
         unsigned long long timeoutClocks = clocksPerMs * timeoutMs;
-        spinKernelDeviceMultistage<<<1, 1, 0, mainstream>>>(latch1, latch2, timeoutClocks);
+        spinKernelDeviceMultistage<<<1, 1, 0, mainstream>>>(latch1, latch2, timeoutClocks, timedOut);
+        HGGC_ASSERT(hggcGetLastError());
     }
 
     return HGGC_SUCCESS;
 }
 
 __global__ void memsetKernelDevice(HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements) {
-    unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
 
@@ -957,7 +1005,7 @@ __global__ void memclearKernelByWarpParityDevice(HGdeviceptr buffer, bool clearO
 }
 
 __global__ void memcmpKernelDevice(HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, HGdeviceptr errorFlag) {
-    unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
 
@@ -1229,6 +1277,39 @@ HGresult verifyWriteOnlyKernel(HGstream stream, HGdeviceptr dstBuffer, size_t nu
     HGGC_ASSERT(hggcGetLastError());
     return HGGC_SUCCESS;
 }
+
+#ifdef MULTINODE
+// Keep pair verification independent of the 2 MiB table used by other tests.
+__global__ void fillPairKernel(uint32_t *data, size_t words, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < words) data[i] = pairPatternWord(seed, i);
+}
+
+__global__ void checkPairKernel(const uint32_t *data, size_t words, uint32_t seed, int *mismatch) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < words && data[i] != pairPatternWord(seed, i)) atomicExch(mismatch, 1);
+}
+
+void fillPairBuffer(HGdeviceptr buffer, size_t bytes, uint32_t seed) {
+    const size_t words = bytes / sizeof(uint32_t);
+    fillPairKernel<<<(words + 511) / 512, 512, 0, HG_STREAM_PER_THREAD>>>(reinterpret_cast<uint32_t*>(buffer), words, seed);
+    HGGC_ASSERT(hggcGetLastError());
+}
+
+void checkPairBuffer(HGdeviceptr buffer, size_t bytes, uint32_t seed, HGdeviceptr mismatch) {
+    const size_t words = bytes / sizeof(uint32_t);
+    checkPairKernel<<<(words + 511) / 512, 512, 0, HG_STREAM_PER_THREAD>>>(
+        reinterpret_cast<const uint32_t*>(buffer), words, seed, reinterpret_cast<int*>(mismatch));
+    HGGC_ASSERT(hggcGetLastError());
+}
+
+void preloadPairKernels() {
+    hggcFuncAttributes unused;
+    HGGC_ASSERT(hggcFuncGetAttributes(&unused, &spinKernelDeviceReportTimeout));
+    HGGC_ASSERT(hggcFuncGetAttributes(&unused, &fillPairKernel));
+    HGGC_ASSERT(hggcFuncGetAttributes(&unused, &checkPairKernel));
+}
+#endif
 
 void preloadKernels(int deviceCount) {
     hggcFuncAttributes unused;
