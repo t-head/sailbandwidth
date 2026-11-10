@@ -16,10 +16,13 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <argparse/argparse.hpp>
+#include <cstdio>
 #include <hgml.h>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 #include "environment.h"
 #include "hggc_version_check.h"
@@ -50,6 +53,10 @@ int localRank = 0;
 int worldRank = 0;
 int worldSize = 1;
 std::string currentTestcaseName;
+bool stopRemainingTestcases = false;
+#ifdef MULTINODE
+std::string errorContext;
+#endif
 Output *output;
 
 std::unique_ptr<Environment> env;
@@ -231,6 +238,19 @@ void runTestcase(std::vector<Testcase*> &testcases, const std::string &testcaseI
         }
     } catch (std::string &s) {
         output->setTestcaseStatusAndAddIfNeeded(test->testKey(), SBW_ERROR_STATUS, s);
+        if (gSettings.isConcurrentPairSchedule() &&
+            (test->testKey().find("multinode_device_to_device_memcpy_") == 0 ||
+             test->testKey().find("multinode_device_to_device_bidirectional_memcpy_") == 0)) {
+            stopRemainingTestcases = true;
+        }
+#ifdef MULTINODE
+    } catch (const std::exception &err) {
+        if (!gSettings.isConcurrentPairSchedule()) throw;
+        std::fprintf(stderr, "Unrecoverable concurrent testcase exception on rank %d, testcase=%s: %s\n",
+                     worldRank, testcaseID.c_str(), err.what());
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        std::exit(1);
+#endif
     }
 }
 
@@ -287,6 +307,31 @@ static bool runtimeSanityCheck() {
     return errors.str().empty();
 }
 
+#ifdef MULTINODE
+static bool concurrentPairArgumentsAgree(int argc, char **argv) {
+    if (worldSize == 1) return true;
+
+    int scheduleSpecified = std::any_of(argv + 1, argv + argc, [](std::string_view arg) {
+        return arg == "--maxConcurrentPairs" || arg.rfind("--maxConcurrentPairs=", 0) == 0;
+    });
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &scheduleSpecified, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+    if (!scheduleSpecified) return true;
+
+    std::string localArguments;
+    for (int i = 1; i < argc; i++) {
+        localArguments.append(argv[i]);
+        localArguments.push_back('\0');
+    }
+    int argumentBytes = static_cast<int>(localArguments.size());
+    ASSERT(MPI_Bcast(&argumentBytes, 1, MPI_INT, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
+    std::string rankZeroArguments = worldRank == 0 ? localArguments : std::string(argumentBytes, '\0');
+    ASSERT(MPI_Bcast(rankZeroArguments.data(), argumentBytes, MPI_CHAR, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
+    int mismatch = localArguments != rankZeroArguments;
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+    return !mismatch;
+}
+#endif
+
 int main(int argc, char **argv) {
     output = new Output();
 
@@ -305,6 +350,7 @@ int main(int argc, char **argv) {
     localRank = env->getLocalRank();
     // Avoid excessive output by limit output to rank 0
     shouldOutput = (worldRank == 0);
+    const bool pairArgumentsAgree = concurrentPairArgumentsAgree(argc, argv);
 #endif
 
     bool legacyJson = false;
@@ -334,6 +380,13 @@ int main(int argc, char **argv) {
         }
     };
     setOutputFormat(initialFormat);
+#ifdef MULTINODE
+    if (!pairArgumentsAgree) {
+        output->addVersionInfo();
+        if (shouldOutput) output->recordError("ERROR: --maxConcurrentPairs requires identical arguments on all MPI ranks");
+        return 1;
+    }
+#endif
     std::vector<Testcase*> testcases = createNodeTestcases();
     std::vector<std::string> testcasesToRun;
     std::vector<std::string> testcasePrefixes;
@@ -379,6 +432,10 @@ int main(int argc, char **argv) {
     program.add_argument("-P", "--targetNumPairs")
         .help("Target pairs for multinode device-to-device pair tests; specifying this option shuffles pair order [default: -1, rank order]")
         .metavar("N").store_into(gSettings.targetNumPairs);
+    program.add_argument("--maxConcurrentPairs")
+        .help("Schedule of multinode device-to-device pair tests: -1 keeps the sequential path, 0 runs phases of up to "
+              "floor(MPI ranks / 2) endpoint-disjoint rank pairs, N caps each phase at N pairs [default: -1]")
+        .metavar("N").store_into(gSettings.maxConcurrentPairs);
     program.add_argument("-H", "--useHugePages").help("Use Transparent Huge Pages for host allocations").store_into(gSettings.useHugePages);
     std::vector<std::string> pairUuids;
     program.add_argument("--pair")
@@ -496,6 +553,22 @@ int main(int argc, char **argv) {
     }
     if (gSettings.nThreads != -1 && gSettings.nThreads <= 0) {
         if (shouldOutput) output->recordError("nThreads must be -1 (auto) or greater than 0");
+        return 1;
+    }
+    if (gSettings.maxConcurrentPairs < -1) {
+        std::stringstream errmsg;
+        errmsg << "ERROR: Invalid maxConcurrentPairs value: " << gSettings.maxConcurrentPairs
+               << ". Must be -1 (one pair at a time), 0 (no limit), or a positive number.";
+        if (shouldOutput) output->recordError(errmsg.str());
+        return 1;
+    }
+    if (gSettings.maxConcurrentPairs > worldSize / 2) {
+        std::stringstream errmsg;
+        errmsg << "ERROR: maxConcurrentPairs (" << gSettings.maxConcurrentPairs
+               << ") exceeds the maximum of " << worldSize / 2 << " rank pairs per phase for worldSize " << worldSize
+               << ", because every rank takes part in at most one pair per phase. Use 0 for no limit or specify a value <= "
+               << worldSize / 2 << ".";
+        if (shouldOutput) output->recordError(errmsg.str());
         return 1;
     }
 
@@ -681,9 +754,10 @@ int main(int argc, char **argv) {
     // device synchronization, so loading in the middle of a test can deadlock.
     preloadKernels(deviceCount);
 
-    // Emit a NOTE explaining that explicit -P shuffles rank pairs, while final matrices remain ordered by rank.
 #ifdef MULTINODE
-    if (gSettings.verbose && gSettings.targetNumPairsSpecified && gSettings.targetNumPairs != 0 && worldSize > 1) {
+    const bool concurrent = gSettings.isConcurrentPairSchedule();
+    const bool noteShuffledPairOrder = gSettings.verbose && gSettings.targetNumPairsSpecified && gSettings.targetNumPairs != 0;
+    if (worldSize > 1 && (concurrent || noteShuffledPairOrder)) {
         bool hasRankPairTestcase = testcasesToRun.empty();
         for (const auto& testcaseID : testcasesToRun) {
             Testcase* test;
@@ -699,7 +773,10 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        if (hasRankPairTestcase) {
+        if (hasRankPairTestcase && concurrent) {
+            output->recordWarning("NOTE: Multinode D2D rank pairs are measured concurrently in phases; "
+                                  "each PPU takes part in at most one rank pair per phase.");
+        } else if (hasRankPairTestcase) {
             OUTPUT << "NOTE: Multinode D2D rank pairs are executed in a shuffled order, "
                       "final result matrices remain ordered by rank."
                    << std::endl << std::endl;
@@ -711,10 +788,12 @@ int main(int argc, char **argv) {
         // run all testcases
         for (auto testcase : testcases) {
             runTestcase(testcases, testcase->testKey());
+            if (stopRemainingTestcases) break;
         }
     } else {
         for (const auto& testcaseIndex : testcasesToRun) {
             runTestcase(testcases, testcaseIndex);
+            if (stopRemainingTestcases) break;
         }
     }
 
@@ -725,5 +804,5 @@ int main(int argc, char **argv) {
     }
 
     output->printInfo();
-    return 0;
+    return stopRemainingTestcases ? 1 : 0;
 }
