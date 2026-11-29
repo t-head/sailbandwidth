@@ -1,0 +1,286 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 T-Head (Shanghai) Semiconductor Co., Ltd. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: SailBandwidth daily hardware test
+
+on:
+  workflow_run:
+    workflows: [build_artifactory]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+# The build workflow's supersession policy must not cancel a test still waiting
+# for its 24-hour PPU allocation. Do not overlap separate daily test runs.
+concurrency:
+  group: >-
+    sailbandwidth-daily-test-${{ github.repository }}-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.conclusion }}
+  queue: max
+
+env:
+  # Validated on the experiment across M890P CX8 and 810E EIC. Workers verify
+  # the installed SDK against the producer handoff before starting any Case.
+  DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:f0ad0a13b1c5723c0a5af87a6f06a82f79bd20a499088a320ee210068318c367
+  SMOKE_NAS_PREFIX: sailbandwidth-daily
+  SMOKE_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+  PRODUCER_RUN: ${{ github.event.workflow_run.id }}
+  PRODUCER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+  PRODUCER_HEAD: ${{ github.event.workflow_run.head_sha }}
+  XLSXWRITER_WHEEL: xlsxwriter-3.2.9-py3-none-any.whl
+  XLSXWRITER_SHA256: 9a5db42bc5dff014806c58a20b9eae7322a134abb6fce3c92c181bfb275ec5b3
+
+jobs:
+  report-support:
+    name: Verify the reporting wheel on CPU
+    if: >-
+      github.repository == 't-head/sailbandwidth' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/build-artifactory-ppu.yml'
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify the pinned wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel="$RUNNER_TEMP/$XLSXWRITER_WHEEL"
+          url="https://files.pythonhosted.org/packages/3a/0c/3662f4a66880196a590b202f0db82d919dd2f89e99a27fadef91c4a33d41/$XLSXWRITER_WHEEL"
+          curl --fail --silent --show-error --proto '=https' --connect-timeout 10 \
+            --max-time 60 --retry 3 --retry-all-errors --retry-max-time 180 --output "$wheel" "$url"
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+      - name: Upload the verified report dependency
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailbandwidth-daily-report-dependency-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.XLSXWRITER_WHEEL }}
+          if-no-files-found: error
+          retention-days: 7
+
+  stage:
+    name: Stage the existing Ubuntu 24.04 / HGGCRT 13 release package
+    needs: report-support
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 30
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      WORKER_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
+    outputs:
+      matrix: ${{ steps.stage.outputs.matrix }}
+      revision: ${{ steps.stage.outputs.revision }}
+      archive_sha: ${{ steps.stage.outputs.archive_sha }}
+      sdk: ${{ steps.stage.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the producer attempt's handoff
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth-daily-handoff-${{ env.PRODUCER_ATTEMPT }}
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PRODUCER_RUN }}
+          path: ${{ runner.temp }}/sailbandwidth-release-handoff
+      - name: Download the release tarball from that run
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth_hggcrt13_ubuntu2404
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PRODUCER_RUN }}
+          path: ${{ runner.temp }}/sailbandwidth-release-package
+      - name: Download the verified reporting wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth-daily-report-dependency-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sailbandwidth-report-deps
+      - id: stage
+        name: Verify producer identity and generate the full NAS selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          phase='private staging setup'
+          private_stage=''
+          trap 'rc=$?; if [[ -n $private_stage ]]; then rm -rf -- "$private_stage"; fi; if (( rc != 0 )); then echo "::error::Daily stage failed during $phase; see private diagnostics when available." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          private_stage=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-stage.XXXXXX")
+          stage_log="$private_stage/stage.log"
+          exec > "$stage_log" 2>&1
+          phase='NAS configuration (set the three SAILBANDWIDTH_NAS Actions secrets)'
+          : "${WORKER_NAS_MOUNT:?}" "${SMOKE_NAS_MOUNT:?}" "${SMOKE_NAS_SUBDIR:?}"
+          archive="$RUNNER_TEMP/sailbandwidth-release-package/sailbandwidth_hggcrt13_ubuntu2404.tar.gz"
+          metadata="$RUNNER_TEMP/sailbandwidth-release-handoff/daily.json"
+          wheel="$RUNNER_TEMP/sailbandwidth-report-deps/$XLSXWRITER_WHEEL"
+          verified="$private_stage/verified"
+          mkdir -- "$verified"
+          phase='producer handoff and archive SHA-256 verification'
+          observed=$(python3 -S -B tests/nightly/daily_handoff.py restore \
+            --archive "$archive" --metadata "$metadata" --run-id "$PRODUCER_RUN" \
+            --attempt "$PRODUCER_ATTEMPT" --output "$verified")
+          read -r revision archive_sha sdk <<< "$observed"
+          # The cron workflow may build an earlier commit than its trigger SHA.
+          # Use that actual source for selection, worker scripts and reporting.
+          phase='producer revision ancestry verification'
+          if ! git merge-base --is-ancestor "$revision" "$PRODUCER_HEAD" &&
+             ! git merge-base --is-ancestor "$revision" refs/remotes/origin/main; then
+            echo '::error::The producer checkout is not part of the trusted main history'
+            exit 1
+          fi
+          phase='verified producer revision checkout'
+          git checkout --detach "$revision"
+          phase='report dependency SHA-256 verification'
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+          phase='NAS preparation'
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          umask 022
+          mkdir -- "$root"
+          mkdir -- "$root/cache"
+          install -d -m 1777 "$root/results" "$root/scratch" "$root/logs" "$root/nas-probes"
+          cat "$stage_log" > "$root/logs/stage.log"
+          exec >> "$root/logs/stage.log" 2>&1
+          # A cancelled run may not reach report cleanup. Only this serialized
+          # workflow sweeps old daily caches, never its current run or reports.
+          if ! python3 -S -B tests/nightly/build_cache.py reclaim --run-root "$root" --stale; then
+            echo '::warning::Could not reclaim all expired daily build caches; see private staging diagnostics.' >&3
+          fi
+          phase='cache publication and selection'
+          install -m 644 "$verified/build.json" "$verified/openmpi.version" "$wheel" "$root/"
+          install -m 644 "$metadata" "$root/daily.json"
+          python3 -S -B tests/nightly/smoke_ci.py write-nas-challenge "$root"
+          python3 -S -B tests/nightly/build_cache.py publish --archive "$archive" \
+            --identity "$root/build.json" --cache "$root/cache/$archive_sha"
+          python3 -S -B tests/nightly/cases.py --dataset full --output "$root/selection" >/dev/null
+          matrix=$(python3 -S -B tests/nightly/smoke_ci.py matrix "$root/selection" --dataset full)
+          {
+            printf 'revision=%s\narchive_sha=%s\nsdk=%s\n' "$revision" "$archive_sha" "$sdk"
+            printf '%s\n' "$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  execute:
+    name: Execute full (${{ matrix.id }})
+    needs: stage
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: ${{ matrix.job_timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.stage.outputs.matrix) }}
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NODES: ${{ matrix.nodes }}
+      SMOKE_GROUP: ${{ matrix.id }}
+      SMOKE_BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
+      DAILY_BUILD_SDK: ${{ needs.stage.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.stage.outputs.revision }}
+          persist-credentials: false
+      - name: Allocate PPUs and run the group
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.DAILY_RUNTIME_IMAGE }}
+          nnodes: ${{ matrix.nodes == 1 && '0' || '2' }}
+          nproc_per_node: ${{ matrix.cards_per_node }}
+          node_selector: ${{ matrix.node_selector }}
+          rack_policy: ${{ matrix.rack_policy }}
+          launch_mode: ${{ matrix.nodes == 2 && 'master' || 'each-node' }}
+          namespace: ppu-sched
+          timeout_minutes: ${{ matrix.cluster_timeout_minutes }}
+          host_volumes: /dev/infiniband:/dev/infiniband
+          container_options: |
+            privileged: true
+            host_network: true
+            dns_policy: ClusterFirstWithHostNet
+          setup_command: |
+            bash "${SOURCE_DIR:-/workspace/source}/tests/nightly/smoke_ci.sh" setup
+          command: |
+            bash "${SOURCE_DIR:-/workspace/source}/tests/nightly/smoke_ci.sh" run
+
+  report:
+    name: Reconcile nightly cases and write per-platform Excel reports
+    needs: [stage, execute]
+    if: ${{ !cancelled() && needs.stage.result == 'success' }}
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 30
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      BUILD_REVISION: ${{ needs.stage.outputs.revision }}
+      BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
+      BUILD_SDK: ${{ needs.stage.outputs.sdk }}
+      EXECUTION_RESULT: ${{ needs.execute.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.stage.outputs.revision }}
+          persist-credentials: false
+      - id: report
+        name: Retain detailed reports on NAS and publish only status totals
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          phase='NAS access'
+          report_deps=''
+          trap 'rc=$?; if [[ -n $report_deps ]]; then rm -f -- "$report_deps/$XLSXWRITER_WHEEL"; rmdir -- "$report_deps" || true; fi; if (( rc != 0 )); then echo "::error::Daily report failed during $phase; see private diagnostics when available." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          exec >> "$root/logs/report.log" 2>&1
+          phase='identity verification'
+          expected=$(python3 -S -B tests/nightly/daily_handoff.py verify-staged "$root" \
+            --run-id "$PRODUCER_RUN" --attempt "$PRODUCER_ATTEMPT")
+          test "$expected" = "$BUILD_REVISION $BUILD_SHA $BUILD_SDK"
+          report_deps=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-report.XXXXXX")
+          wheel="$report_deps/$XLSXWRITER_WHEEL"
+          install -m 600 "$root/$XLSXWRITER_WHEEL" "$wheel"
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+          phase='worker evidence and result reconciliation'
+          nas_rc=0
+          python3 -S -B tests/nightly/smoke_ci.py verify-nas-probes "$root" --dataset full \
+            > "$root/logs/nas-probes.log" 2>&1 || nas_rc=$?
+          if [ "$nas_rc" != 0 ]; then
+            echo '::error::Worker NAS or PPU checks failed; see the retained diagnostics.' >&3
+          fi
+          rc=0
+          PYTHONPATH="$wheel" python3 -S -B tests/nightly/report.py \
+            --selection "$root/selection" --results "$root/results" --identity "$root/build.json" \
+            --output "$root/reports" --excel > "$root/logs/reconciliation.log" 2>&1 || rc=$?
+          if [ -f "$root/reports/summary.json" ]; then
+            python3 -S -B tests/nightly/smoke_ci.py public-summary "$root/reports/summary.json" --dataset full \
+              > "$RUNNER_TEMP/sailbandwidth-daily-summary.json"
+            cat "$RUNNER_TEMP/sailbandwidth-daily-summary.json" >&3
+          fi
+          test "$nas_rc" = 0 && test "$rc" = 0 && test "$EXECUTION_RESULT" = success
+      - name: Reclaim the build cache after successful execution and reconciliation
+        if: ${{ success() && needs.execute.result == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          trap 'rc=$?; if (( rc != 0 )); then echo "::error::Could not reclaim the run build cache; see the retained diagnostics." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          exec >> "$root/logs/report.log" 2>&1
+          python3 -S -B tests/nightly/build_cache.py reclaim --run-root "$root"
+      - name: Upload non-sensitive status totals
+        if: ${{ !cancelled() && steps.report.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailbandwidth-daily-summary-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sailbandwidth-daily-summary.json
+          if-no-files-found: ignore
+          retention-days: 90
