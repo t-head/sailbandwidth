@@ -147,6 +147,42 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(self.parse([record(), performance.PASS], exit_code=-9)[0], "FAILED")
         self.assertEqual(self.parse([record(), performance.PASS], timed_out=True)[0], "TIMED_OUT")
 
+    def test_vpipe_default_case_passes_known_tma_skips_with_valid_metrics(self):
+        case = cases.make_case(*cases.VPIPE_CASE, 1200, ["--enableVpipeIdReadOptimize"])
+        group = {"platform": "m890p-cx8", "nodes": 1, "cards_per_node": 8}
+        lines = [f"Waived {key}: TMA is not implemented on PPU" for key in sorted(performance.VPIPE_TMA_SKIP_TESTS)]
+        status, detail, metrics = performance.interpret_case([*lines, record(), performance.PASS], 0, case, group)
+        self.assertEqual(status, "PASSED")
+        self.assertEqual(detail.count("TMA is not implemented on PPU"), 6)
+        self.assertEqual(len(metrics), 1)
+
+    def test_only_reviewed_vpipe_case_and_skip_reasons_can_pass(self):
+        case = cases.make_case(*cases.VPIPE_CASE, 1200, ["--enableVpipeIdReadOptimize"])
+        group = {"platform": "m890p-cx8", "nodes": 1, "cards_per_node": 8}
+        tma = "device_to_device_memcpy_read_tma"
+        waived = f"Waived {tma}: TMA is not implemented on PPU"
+        for lines, exit_code, expected in (
+            ([waived, performance.PASS], 0, "INVALID_OUTPUT"),
+            ([waived, waived, record(), performance.PASS], 0, "INVALID_OUTPUT"),
+            ([waived, record(f"{tma}_total"), performance.PASS], 0, "INVALID_OUTPUT"),
+            ([waived, record(), "Waived another_tma: TMA is not implemented on PPU", performance.PASS], 0, "WAIVED"),
+            ([f"Waived {tma}: device initialization failed", record(), performance.PASS], 0, "WAIVED"),
+            ([waived, record(), performance.VPIPE_UNSUPPORTED, performance.PASS], 0, "WAIVED"),
+            ([waived, record(), performance.FAIL, performance.PASS], 0, "FAILED"),
+            ([waived, record(), performance.PASS], 1, "FAILED"),
+        ):
+            with self.subTest(lines=lines, exit_code=exit_code):
+                self.assertEqual(performance.interpret_case(lines, exit_code, case, group)[0], expected)
+        lines = [waived, record(), performance.PASS]
+        for other, allocation in (
+            (cases.make_case(case.family, "another_case", case.timeout, case.arguments), group),
+            (case, dict(group, platform="810e-eic", cards_per_node=16)),
+        ):
+            with self.subTest(case=other, allocation=allocation):
+                self.assertEqual(performance.interpret_case(lines, 0, other, allocation)[0], "WAIVED")
+        explicit = cases.make_case("m890p-performance", "explicit_tma", 300, ["-t", tma])
+        self.assertEqual(performance.interpret_case([waived, performance.PASS], 0, explicit, group)[0], "WAIVED")
+
 
 class BuildTests(unittest.TestCase):
     def test_hash_invalid_content_can_be_republished_and_extract_both_modes(self):
@@ -255,6 +291,8 @@ trace = os.getenv('{run_cases.PROGRESS_LOG_ENV}')
 if trace:
     assert args == ['--enableVpipeIdReadOptimize', '-F', 'perf']
     Path(trace).write_text('START fixture 0 ms\\nFINISH fixture 1 ms\\n')
+if args == ['--enableVpipeIdReadOptimize', '-F', 'perf']:
+    print('Waived device_to_device_memcpy_read_tma: TMA is not implemented on PPU')
 name = args[args.index('-t') + 1] if '-t' in args else '{OP}'
 unit = '-ns' if 'latency' in name else '+GB/s'
 print(f'&&&& PERF sailbandwidth/{{name}}/PPU0/PPU1 12.5 {{unit}}')
@@ -293,6 +331,12 @@ os.execv(args[idx], args[idx:])
             counts = report.report(root / "selection", root / "results", expected, root / "csv")
             self.assertEqual(counts["platforms"], expected_counts)
             self.assertEqual(smoke_ci.public_summary(counts, dataset=dataset)["platforms"], expected_counts)
+            if dataset in ("full", "vpipe"):
+                row, = (root / "results").glob(f"*/{'/'.join(cases.VPIPE_CASE)}/result.json")
+                self.assertEqual(cases.read_json(row)["status"], "PASSED")
+                self.assertIn("Expected TMA capability skips", cases.read_json(row)["detail"])
+                csv_report = root / "csv" / "m890p-cx8-cases.csv"
+                self.assertIn("Expected TMA capability skips", csv_report.read_text(encoding="utf-8"))
             # Exercise optional Excel output when the reporting dependency is available.
             try:
                 import xlsxwriter  # noqa: F401

@@ -15,8 +15,8 @@ import tempfile
 import time
 
 from build_cache import extract, identity
-from cases import ENV_KEYS, VPIPE, load_group, load_manifest, validate_arguments, write_json
-from performance import METRIC_FIELDS, interpret
+from cases import ENV_KEYS, load_group, load_manifest, write_json
+from performance import METRIC_FIELDS, interpret_case
 
 
 PROGRESS_LOG_ENV = "SAILBANDWIDTH_TESTCASE_PROGRESS_LOG"
@@ -103,9 +103,7 @@ def execute_case(case, group, env, argv, output, build, *, progress=False):
             status, detail = "CANCELLED", "Runner was interrupted"
         else:
             with raw.open(encoding="utf-8", errors="replace") as stream:
-                status, detail, metrics = interpret(
-                    stream, returncode, validate_arguments(case.arguments),
-                    group["nodes"] * group["cards_per_node"], bool(VPIPE.intersection(case.arguments)), timed_out)
+                status, detail, metrics = interpret_case(stream, returncode, case, group, timed_out)
     except (OSError, subprocess.TimeoutExpired) as error:
         status, detail = "EXECUTION_ERROR", str(error)
     if metrics:

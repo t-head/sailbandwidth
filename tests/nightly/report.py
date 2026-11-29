@@ -10,8 +10,8 @@ import math
 from pathlib import Path
 
 from build_cache import identity
-from cases import VPIPE, load_group, load_manifest, read_json, validate_arguments, write_json
-from performance import METRIC_FIELDS, interpret
+from cases import load_group, load_manifest, read_json, write_json
+from performance import METRIC_FIELDS, interpret_case
 
 
 CASE_COLUMNS = ("group", "family", "name", "status", "detail", "arguments", "duration_seconds")
@@ -40,11 +40,11 @@ def verify_case(path, case, group, build):
             if type(result["returncode"]) is not int:
                 raise ValueError("Missing benchmark execution record")
             with (path / "raw.log").open(encoding="utf-8", errors="replace") as stream:
-                observed, _, metrics = interpret(stream, result["returncode"], validate_arguments(case.arguments),
-                                                 group["nodes"] * group["cards_per_node"],
-                                                 bool(VPIPE.intersection(case.arguments)))
+                observed, observed_detail, metrics = interpret_case(stream, result["returncode"], case, group)
             if observed != status:
                 raise ValueError("Retained status does not match benchmark output")
+            if status == "PASSED":
+                detail = observed_detail
         if count != len(metrics):
             raise ValueError("Retained measurement count does not match benchmark output")
         return status, detail, duration, metrics

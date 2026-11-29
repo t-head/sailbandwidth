@@ -5,6 +5,8 @@
 import math
 import re
 
+from cases import VPIPE, is_vpipe_default_case, validate_arguments
+
 
 PASS = "&&&& sailbandwidth test PASSED"
 FAIL = "&&&& sailbandwidth test FAILED"
@@ -14,9 +16,26 @@ WAIVER = re.compile(r"(?:Waived|Skipping) ([A-Za-z0-9_.-]+): (.*)\Z")
 ERROR = re.compile(r"(?:ERROR:|(?:Error|ERROR|Not Found) [A-Za-z0-9_.-]+:)")
 VPIPE_UNSUPPORTED = "sailbandwidth was built without Vpipe ID support"
 METRIC_FIELDS = ("matrix", "row", "column", "unit", "value")
+VPIPE_TMA_SKIP_REASON = "TMA is not implemented on PPU"
+VPIPE_TMA_SKIP_TESTS = frozenset({
+    "device_to_device_memcpy_read_tma",
+    "device_to_device_memcpy_write_tma",
+    "device_to_device_bidirectional_memcpy_read_tma",
+    "device_to_device_bidirectional_memcpy_write_tma",
+    "device_to_device_latency_tma",
+    "device_local_copy_tma",
+})
 
 
-def interpret(lines, returncode, operation, devices, requires_vpipe, timed_out=False):
+def interpret_case(lines, returncode, case, group, timed_out=False):
+    """Use the same generated Case policy in execution and reconciliation."""
+    allow_tma_skips = (is_vpipe_default_case(case) and
+                       (group.get("platform"), group["nodes"], group["cards_per_node"]) == ("m890p-cx8", 1, 8))
+    return interpret(lines, returncode, validate_arguments(case.arguments), group["nodes"] * group["cards_per_node"],
+                     bool(VPIPE.intersection(case.arguments)), timed_out, allow_tma_skips=allow_tma_skips)
+
+
+def interpret(lines, returncode, operation, devices, requires_vpipe, timed_out=False, *, allow_tma_skips=False):
     """Return status, diagnostic and validated matrix entries from raw output."""
     if timed_out:
         return "TIMED_OUT", "Case exceeded its time limit", []
@@ -38,7 +57,7 @@ def interpret(lines, returncode, operation, devices, requires_vpipe, timed_out=F
         elif (match := WAIVER.fullmatch(line)):
             if operation and match[1] != operation:
                 return "INVALID_OUTPUT", f"Unexpected waived testcase: {match[1]}", []
-            waivers.append(f"{match[1]}: {match[2]}")
+            waivers.append((match[1], match[2]))
         elif line.startswith(METRIC_PREFIX):
             match = METRIC.fullmatch(line)
             if not match:
@@ -65,10 +84,21 @@ def interpret(lines, returncode, operation, devices, requires_vpipe, timed_out=F
         return "INVALID_OUTPUT", "Expected exactly one SailBandwidth completion marker", []
     if requires_vpipe and ignored_vpipe:
         return "WAIVED", "Vpipe options were ignored by the benchmark build", []
+    detail = ""
     if waivers:
         if operation and metrics:
             return "INVALID_OUTPUT", "One testcase emitted both measurements and a waiver", []
-        return "WAIVED", "; ".join(waivers), metrics
+        detail = "; ".join(f"{test}: {reason}" for test, reason in waivers)
+        if not (allow_tma_skips and operation is None and requires_vpipe and all(
+                test in VPIPE_TMA_SKIP_TESTS and reason == VPIPE_TMA_SKIP_REASON for test, reason in waivers)):
+            return "WAIVED", detail, metrics
+        skipped = {test for test, _ in waivers}
+        if len(skipped) != len(waivers):
+            return "INVALID_OUTPUT", "Duplicate TMA capability skip", []
+        if any(any(row["matrix"] == test or row["matrix"].startswith(test + "_") for test in skipped)
+               for row in metrics):
+            return "INVALID_OUTPUT", "A skipped TMA testcase also emitted measurements", []
+        detail = "Expected TMA capability skips: " + detail
     if not metrics:
         return "INVALID_OUTPUT", "No measured performance cells", []
-    return "PASSED", "", metrics
+    return "PASSED", detail, metrics

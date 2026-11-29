@@ -115,8 +115,13 @@ after hardware and result publication checks are green.
 5. **Reconcile and report.** Run `report.py --selection SELECTION --results RESULTS
    --identity BUILD_JSON --output REPORTS --excel` even after a test failure.
    Final status requires the expected Case keys and the same build identity.
-   A waiver is not a pass. Matrix cells retain their test, row, column, unit and
-   value; no throughput or variability threshold is used. Keep NAS raw logs
+   Waivers are not passes, except the known TMA capability skips within the
+   default-test Vpipe Case on M890P CX8 (one node, eight PPUs). The Case still
+   requires a successful exit, a pass marker and valid measurements for runnable
+   tests. The report retains the skipped test names and reasons. An explicitly
+   selected TMA test or any other waiver does not count as passing. Matrix cells
+   retain their test, row, column, unit and value; no throughput or variability
+   threshold is used. Keep NAS raw logs
    unchanged. Review logs, diagnostics and platform metadata before publishing
    to public artifacts; do not upload the run directory wholesale. Use a
    90-day retention policy for approved artifacts where allowed. Reconcile
@@ -157,8 +162,10 @@ scoped by run ID and attempt; rerun all jobs rather than only the failed jobs.
 
 Two Excel reports, the per-case data and the raw logs stay in the run-owned NAS
 folder. Only status totals (plus the separate build artifact) are uploaded to
-GitHub. Missing or waived cases do not count as passing; a cancelled workflow may
-not produce a report. The experiment has no schedule and does not replace check-in.
+GitHub. Missing or waived cases do not count as passing. The expected TMA skips
+in the M890P default-test Vpipe Case are recorded in a passing Case's details,
+not counted as Case-level waivers. A cancelled workflow may not produce a report.
+The experiment has no schedule and does not replace check-in.
 
 ### One-allocation MPI diagnosis on the experiment branch
 
