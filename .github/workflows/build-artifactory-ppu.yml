@@ -406,6 +406,7 @@ jobs:
       sdk_url: ${{ matrix.sdk_url }}
       sdk_name: ${{ matrix.sdk_name }}
       pkg_name: ${{ matrix.pkg_name }}
+      DAILY_HANDOFF: ${{ github.event_name == 'schedule' && github.repository == 't-head/sailbandwidth' && matrix.os == 'ubuntu2404' && matrix.hggcrt == '13' }}
       # Passed to build.sh as --cpu_num; 0 means "as many make jobs as cores", which keeps the
       # 8 vCPU runner busy without the unbounded `make -j` fallback build.sh uses otherwise.
       cpu: ${{ inputs.cpu_num || '0' }}
@@ -521,17 +522,31 @@ jobs:
               exit 1
             fi
           fi
+          if [ "$DAILY_HANDOFF" = true ]; then
+            if ! cp "$sdk_release" /tmp/sailbandwidth-daily-handoff/sdk-release.yaml ||
+               ! dpkg-query -W -f='${Version}\n' openmpi-bin libopenmpi3t64 > /tmp/sailbandwidth-daily-handoff/openmpi.version; then
+              echo '::warning::Daily hardware handoff metadata is unavailable; the release tarball is unaffected'
+            fi
+          fi
           INSIDE
+          handoff_mount=()
+          if [ "$DAILY_HANDOFF" = true ]; then
+            handoff_dir=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-daily-handoff.XXXXXX")
+            printf 'DAILY_HANDOFF_DIR=%s\n' "$handoff_dir" >> "$GITHUB_ENV"
+            handoff_mount=(-v "$handoff_dir:/tmp/sailbandwidth-daily-handoff")
+          fi
           docker run --rm \
             --user root \
             -v "${GITHUB_WORKSPACE}:/workspace/source" \
             -v "${RUNNER_TEMP}/build-inside.sh:/tmp/build-inside.sh:ro" \
+            "${handoff_mount[@]}" \
             -w /workspace/source \
             -e source_home \
             -e build_output \
             -e sdk_url \
             -e sdk_name \
             -e pkg_name \
+            -e DAILY_HANDOFF \
             -e cpu \
             "${{ matrix.image }}" \
             bash /tmp/build-inside.sh
@@ -583,6 +598,32 @@ jobs:
           path: ${{ matrix.output_dir }}/${{ matrix.pkg_name }}.tar.gz
           if-no-files-found: error
           compression-level: 0
+          retention-days: 30
+
+      - name: Record daily test handoff for Ubuntu 24.04 / HGGCRT 13
+        id: daily-handoff
+        if: env.DAILY_HANDOFF == 'true'
+        continue-on-error: true
+        env:
+          BUILD_REVISION: ${{ needs.prepare.outputs.slot_commit || github.sha }}
+        run: |
+          set -euo pipefail
+          revision=$(git -C sailbandwidth rev-parse HEAD)
+          test "$revision" = "$BUILD_REVISION"
+          python3 -S -B sailbandwidth/tests/nightly/daily_handoff.py create \
+            --archive "$workspace_output/$pkg_name.tar.gz" --revision "$revision" \
+            --sdk-release "$DAILY_HANDOFF_DIR/sdk-release.yaml" \
+            --mpi-versions "$DAILY_HANDOFF_DIR/openmpi.version" --sdk-name "$sdk_name" \
+            --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --output "$DAILY_HANDOFF_DIR/daily.json"
+
+      - name: Upload daily test handoff separately from the release package
+        if: steps.daily-handoff.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailbandwidth-daily-handoff-${{ github.run_attempt }}
+          path: ${{ env.DAILY_HANDOFF_DIR }}/daily.json
+          if-no-files-found: error
           retention-days: 30
 
   # One transfer-back call per OS / HGGCRT row. The reusable workflow publishes the row artifact
