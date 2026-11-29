@@ -396,6 +396,9 @@ class ExecutionTests(unittest.TestCase):
     def test_real_subprocess_smoke_generation_execution_and_excel(self):
         self.check_execution_and_excel("smoke", {"810e-eic": {"PASSED": 4}, "m890p-cx8": {"PASSED": 7}})
 
+    def test_real_subprocess_handoff_generation_execution_and_excel(self):
+        self.check_execution_and_excel("handoff", {"810e-eic": {"PASSED": 1}, "m890p-cx8": {"PASSED": 1}})
+
     def check_execution_and_excel(self, dataset, expected_counts):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -450,6 +453,9 @@ os.execv(args[idx], args[idx:])
                 self.assertIn("Expected TMA capability skips", cases.read_json(row)["detail"])
                 csv_report = root / "csv" / "m890p-cx8-cases.csv"
                 self.assertIn("Expected TMA capability skips", csv_report.read_text(encoding="utf-8"))
+            if dataset == "handoff":
+                row, = (root / "results").glob("*/m890p-mpi/*/result.json")
+                self.assertEqual(cases.read_json(row)["metric_count"], 240)
             # Exercise optional Excel output when the reporting dependency is available.
             try:
                 import xlsxwriter  # noqa: F401
@@ -480,7 +486,8 @@ os.execv(args[idx], args[idx:])
             reconciled = report.report(root / "selection", root / "results", expected, root / "partly-unreadable")
             self.assertEqual(sum(row.get("INVALID_RESULT", 0) for row in reconciled["platforms"].values()),
                              broken_group["case_count"] + 1)
-            self.assertGreater(sum(row.get("PASSED", 0) for row in reconciled["platforms"].values()), 0)
+            expected_passed = sum(row["PASSED"] for row in expected_counts.values()) - broken_group["case_count"] - 1
+            self.assertEqual(sum(row.get("PASSED", 0) for row in reconciled["platforms"].values()), expected_passed)
             self.assertTrue((root / "partly-unreadable/810e-eic-cases.csv").is_file())
             self.assertTrue((root / "partly-unreadable/m890p-cx8-cases.csv").is_file())
             self.assertFalse(list(root.glob("sailbandwidth-*")))

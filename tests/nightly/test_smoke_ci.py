@@ -81,6 +81,27 @@ class SmokeCI(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wrong full coverage"):
                 smoke_ci.selection_matrix(output, "full")
 
+    def test_handoff_selects_exact_cases_and_requires_three_worker_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "selection"
+            cases.generate(cases.ROOT / "families.json", output, "handoff")
+            rows = smoke_ci.selection_matrix(output, "handoff")["include"]
+            self.assertEqual({(row["platform"], row["nodes"], row["cards_per_node"], row["rack_policy"])
+                              for row in rows}, {("810e-eic", 1, 16, ""), ("m890p-cx8", 2, 8, "same")})
+            selected = [case for row in rows for case in cases.load_group(output / row["id"])[2]]
+            self.assertEqual({(case.family, case.name) for case in selected}, cases.HANDOFF_CASES)
+            self.assertEqual(len(selected), 2)
+            slots = smoke_ci.nas_probe_slots(root, dataset="handoff")
+            self.assertCountEqual(slots.values(), [16, 8, 8])
+            (root / smoke_ci.NAS_PROBES).mkdir()
+            smoke_ci.write_nas_challenge(root)
+            for (group, rank), devices in slots.items():
+                with self.assertRaisesRegex(ValueError, "missing="):
+                    smoke_ci.verify_nas_probes(root, dataset="handoff")
+                smoke_ci.record_nas_probe(root, group, rank, devices, dataset="handoff")
+            smoke_ci.verify_nas_probes(root, dataset="handoff")
+
     def test_public_summary_excludes_details_and_requires_complete_counts(self):
         summary = {"dataset": "smoke", "platforms": {"m890p-cx8": {"PASSED": 5, "MISSING": 2},
                                                      "810e-eic": {"PASSED": 4}},

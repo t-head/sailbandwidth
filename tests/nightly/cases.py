@@ -29,7 +29,11 @@ VPIPE = {"--enableVpipeIdReadOptimize", "--useSingleLinkForIcnRead",
          "--linkId", "--vpipeIdForDie0", "--vpipeIdForDie1"}
 FLAGS = VPIPE | {"--displayUR", "--disableVm", "--enableSplitSizeReadOptimize"}
 CSV_FIELDS = ["family", "name", "timeout_seconds", "arguments"]
-DATASETS = ("smoke", "full")
+DATASETS = ("smoke", "full", "handoff")
+HANDOFF_CASES = frozenset({
+    ("m890p-mpi", "test_sailbandwidth_perf_device_to_device_memcpy_write_ce_ranks_16_nnodes2"),
+    ("810e-performance", "test_op_device_local_copy_i_1"),
+})
 VPIPE_CASE = ("m890p-functional", "test_op_sailbandwidth_vpipeid")
 VPIPE_TIMEOUT_SECONDS = 1200
 EIC_TIMEOUT_SECONDS = 1200
@@ -188,6 +192,12 @@ def generate(source, output, dataset):
                      for name, args in sorted(family["cases"].items()))
     if families != set(FAMILIES):
         raise ValueError("Incomplete family coverage")
+    if dataset == "handoff":
+        staged = {key: selected for key, cases in staged.items()
+                  if (selected := [case for case in cases if (case.family, case.name) in HANDOFF_CASES])}
+        keys = [(case.family, case.name) for cases in staged.values() for case in cases]
+        if len(keys) != len(HANDOFF_CASES) or set(keys) != HANDOFF_CASES:
+            raise ValueError("Missing or duplicate handoff Cases")
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"format_version": 1, "dataset": dataset, "source_revision": revision, "groups": []}
     for index, ((platform, nodes, cards, env), cases) in enumerate(sorted(staged.items()), 1):
