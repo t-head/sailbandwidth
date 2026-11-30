@@ -33,7 +33,7 @@ message(STATUS "USE_VPIPEID=${USE_VPIPEID}")
 set(CMAKE_SKIP_BUILD_RPATH TRUE)
 
 project(sailbandwidth
-    VERSION 2.2.1
+    VERSION 2.3.0
     LANGUAGES C CXX)
 
 configure_file(
