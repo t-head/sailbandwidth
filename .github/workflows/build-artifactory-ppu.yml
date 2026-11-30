@@ -674,6 +674,19 @@ jobs:
         with:
           ref: ${{ needs.stage.outputs.revision }}
           persist-credentials: false
+      # cluster-run also logs controller-side source staging and cleanup.
+      # Keep this value out of the worker environment.
+      - name: Mask the controller NAS mount before cluster-run
+        shell: bash
+        env:
+          CONTROLLER_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
+        run: |
+          set -euo pipefail
+          mount=${CONTROLLER_NAS_MOUNT:?Missing controller NAS secret}
+          mount=${mount//%/%25}
+          mount=${mount//$'\r'/%0D}
+          mount=${mount//$'\n'/%0A}
+          printf '::add-mask::%s\n' "$mount"
       - name: Allocate PPUs and run the group
         uses: t-head/ci-infra/cluster-run@main
         with:
