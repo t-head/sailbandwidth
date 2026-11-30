@@ -83,7 +83,7 @@ setup_worker() {
     fi
     ppu-smi -L
     python3 -S -B "$scripts/smoke_ci.py" record-nas-probe "$root" \
-        --dataset full --group="$group" --rank="$rank"
+        --dataset "${SMOKE_DATASET:-full}" --group="$group" --rank="$rank"
 }
 
 # Allow the helper functions to be exercised without a worker or an SDK.
@@ -113,7 +113,7 @@ case ${1:-} in
         ;;
     run)
         worker_logs run
-        python3 -S -B "$scripts/smoke_ci.py" verify-nas-probes "$root" --dataset full --group="$group"
+        python3 -S -B "$scripts/smoke_ci.py" verify-nas-probes "$root" --dataset "${SMOKE_DATASET:-full}" --group="$group"
         sdk_env
         export PATH="/usr/bin:$PATH"
         ulimit -l unlimited

@@ -16,7 +16,7 @@ from report import RECORDED
 
 SMOKE_GROUPS = {("810e-eic", 1, 16): 4, ("m890p-cx8", 1, 8): 5, ("m890p-cx8", 2, 8): 2}
 FULL_GROUPS = {("810e-eic", 1, 16): 37, ("m890p-cx8", 1, 8): 48, ("m890p-cx8", 2, 8): 10}
-DATASET_GROUPS = {"smoke": SMOKE_GROUPS, "full": FULL_GROUPS}
+DATASET_GROUPS = {"smoke": SMOKE_GROUPS, "full": FULL_GROUPS, "vpipe-review": {("m890p-cx8", 1, 8): 1}}
 SMOKE_CLUSTER_MINUTES = 90
 FULL_CLUSTER_MINUTES = 24 * 60
 JOB_HEADROOM_MINUTES = 25
@@ -39,7 +39,7 @@ def selection_matrix(selection, dataset):
                 group["rack_policy"] != ("same" if nodes == 2 else "")):
             raise ValueError(f"Unexpected {dataset} allocation or rack policy")
         resources[spec] = len(cases)
-        budget = FULL_CLUSTER_MINUTES if dataset == "full" else SMOKE_CLUSTER_MINUTES
+        budget = FULL_CLUSTER_MINUTES if dataset != "smoke" else SMOKE_CLUSTER_MINUTES
         rows.append(dict(group, cluster_timeout_minutes=budget, job_timeout_minutes=budget + JOB_HEADROOM_MINUTES))
     if resources != DATASET_GROUPS[dataset]:
         raise ValueError(f"Wrong {dataset} coverage: {resources}")

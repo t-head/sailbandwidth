@@ -29,7 +29,7 @@ VPIPE = {"--enableVpipeIdReadOptimize", "--useSingleLinkForIcnRead",
          "--linkId", "--vpipeIdForDie0", "--vpipeIdForDie1"}
 FLAGS = VPIPE | {"--displayUR", "--disableVm", "--enableSplitSizeReadOptimize"}
 CSV_FIELDS = ["family", "name", "timeout_seconds", "arguments"]
-DATASETS = ("smoke", "full")
+DATASETS = ("smoke", "full", "vpipe-review")
 VPIPE_CASE = ("m890p-functional", "test_op_sailbandwidth_vpipeid")
 VPIPE_TIMEOUT_SECONDS = 1200
 EIC_TIMEOUT_SECONDS = 1200
@@ -193,6 +193,10 @@ def generate(source, output, dataset):
     for index, ((platform, nodes, cards, env), cases) in enumerate(sorted(staged.items()), 1):
         if dataset == "smoke":
             cases = smoke_cases(cases)
+        if dataset == "vpipe-review":
+            cases = [case for case in cases if is_vpipe_default_case(case)]
+            if not cases:
+                continue
         group_id = f"{platform}-{nodes}n-g{index:02}"
         path = output / group_id
         path.mkdir()

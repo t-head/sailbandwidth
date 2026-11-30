@@ -1,124 +1,39 @@
-name: build_artifactory
-
-# Build sailbandwidth release packages for every supported OS / HGGCRT combination inside the
-# matching docker image, keep one Actions artifact per combination and transfer every one of
-# them back to the internal artifact server:
-#
-#   <pkg_name>                                 (Actions artifact, always a zip)
-#     <pkg_name>.tar.gz                        (the whole release package, at the zip top level)
-#
-# <pkg_name> is sailbandwidth_hggcrt<12|13>_<os>, so the OS and the runtime of a download are
-# readable from the artifact name alone. The rows are deliberately not merged: they differ in
-# toolchain and runtime ABI, and a consumer picks exactly one of them.
-#
-# The transfer back is one call per row to t-head/ci-infra's upload-artifact-properties workflow,
-# which publishes the row artifact as the zip it already is, so nothing is packed a second time.
-# The artifact name carries no run suffix, so the file name is stable across runs and a re-run of
-# one slot replaces that zip instead of leaving a second one behind:
-#   github_generic/nightly/<owner>/<repo>/comm.<ref>-<stamp>/<pkg_name>.zip
-# Every row of one run shares that version directory, so a consumer that knows the ref and the
-# label can build the URL directly; the rows differ by file name and by the os / runtime
-# properties set on each item, and the run id / attempt travel as item properties too. The upload
-# job and the image pull of every build row authenticate with the release account
-# (RELEASE_USERNAME / RELEASE_TOKEN); no other step needs a secret.
-#
-# Each item also carries a note in the free-form `extra_info` property, which is the field an
-# artifact page shows next to a package. The note is one JSON object with a single key, so the whole
-# comment travels as one value instead of a structure a consumer has to know:
-#   {"comment":"sailbandwidth-main-c890e7d@sail-2.2.1-184ee6"}
-# The value is <repo>-<branch>-<commit 7>@sail-<SDK version>-<SDK build hash>: repo/branch/commit
-# name what was built (a nightly names its slot commit, not the triggering one), sail names the SDK
-# the row compiled against as recorded in PPU_SDK/release.yaml, which the build step compares against
-# the installer name before publishing. Every row repeats it with its own SDK package.
-#
-# Each matrix entry calls one of the tar build scripts in .github/workflows/scripts:
-#   hggcrt 12 -> sailbandwidth_hggcrt12_tar_build.sh
-#   hggcrt 13 -> sailbandwidth_hggcrt13_tar_build.sh
-#
-# The container images are plain OS base images under download.t-head.cn/docker_base. They no
-# longer ship the PPU SDK, so each matrix row also carries the SDK run package for its OS and
-# HGGCRT runtime: the tar build script downloads sdk_url into sdk_name and installs it under
-# ${source_home}, which lets one base image serve both hggcrt rows. Every enabled row must carry
-# a container image, otherwise the prepare job fails fast. The registry advertises an anonymous
-# pull as 401, so each row logs in with the release account before it pulls its image.
-#
-# Everything runs on the internal x86-ubuntu2404-8-32 runner pool (8 vCPU / 32 GB): the matching
-# distribution image is started locally with docker and the workspace is bind-mounted at
-# /workspace/source, the layout the build scripts already assume, so no internal k8s cluster,
-# NAS mount or scheduler worker pod is involved.
-#
-# The artifact label is the UTC+8 YYYY-MM-DD-1900 nightly slot of a scheduled run, and a nightly
-# run also builds the default-branch commit as of that 19:00 timestamp: a queued-late run still
-# produces the slot's code and a predictable upload path. Push runs keep their real YYYY-MM-DD-HHmm
-# start time and the commit that triggered them, so two builds of one day never share a version.
-# artifact_version overrides the label, and a label that itself names a UTC+8 instant
-# (YYYY-MM-DD-HHmm) also pins the build to the commit this ref had at that instant, so a nightly
-# slot can be re-run hours later without picking up the commits that landed in between and the code
-# inside the tarballs always matches the label a consumer reads.
+# Experiment only: exercise the release build and nightly hardware consumer
+# in one manually dispatched run, without publishing a release package.
+name: SailBandwidth Vpipe handoff review experiment
 
 on:
-  # Nightly artifact build at 19:00 UTC+8 (11:00 UTC; GitHub cron is always UTC). GitHub only
-  # picks schedule triggers up from the default branch, so this stays dormant until the file
-  # is merged there. The scheduler queues runs instead of starting them on the minute, so the
-  # build really starts a few minutes after 19:00; the label and the built commit are the slot's.
-  schedule:
-    - cron: '0 11 * * *'
-  # Build on every push to the default branch. `paths` keeps ordinary source commits from
-  # burning a full matrix build; the nightly schedule above is what produces regular artifacts.
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/build-artifactory-ppu.yml
-      - .github/workflows/scripts/sailbandwidth_hggcrt12_tar_build.sh
-      - .github/workflows/scripts/sailbandwidth_hggcrt13_tar_build.sh
   workflow_dispatch:
-    inputs:
-      os_versions:
-        description: 'JSON array of OS labels; every BUILD_TABLE row is enabled: ubuntu2004, ubuntu2204, ubuntu2404, alios7, alios8, alinux3, alinux4'
-        required: true
-        type: string
-        default: '["ubuntu2004","ubuntu2204","ubuntu2404","alios7","alios8","alinux3","alinux4"]'
-      hggcrt_versions:
-        description: 'JSON array of HGGCRT runtime versions; allowed: 12, 13; both are enabled in BUILD_TABLE'
-        required: true
-        type: string
-        default: '["12","13"]'
-      artifact_version:
-        description: 'Label used for the upload version and the run summary; empty means the UTC+8 "YYYY-MM-DD-1900" slot for a scheduled run and the actual "YYYY-MM-DD-HHmm" start time otherwise. A YYYY-MM-DD-HHmm label also pins the built commit to what this ref had at that UTC+8 instant'
-        required: false
-        type: string
-        default: ''
-      cpu_num:
-        description: 'Parallelism passed to build.sh --cpu_num; 0 means one make job per core (nproc)'
-        required: true
-        type: string
-        default: '0'
-      max_parallel:
-        description: 'Matrix rows compiled at once; must not exceed the number of online x86-ubuntu2404-8-32 runners, extra rows just queue'
-        required: false
-        type: string
-        default: '8'
 
 permissions:
   contents: read
-  # The build jobs upload through the Actions artifact API and the transfer-back job downloads
-  # through it again, so the scope is granted explicitly; an explicit permissions block sets
-  # everything else to none.
   actions: read
 
 concurrency:
-  # The event name is part of the group on purpose: a push or a manual dispatch on main must not
-  # cancel the nightly run that is already building the previous commit.
-  group: build-artifactory-ppu-${{ github.event_name }}-${{ github.ref }}
-  # Within one event type, a newer run on the same ref supersedes whatever is still running: the
-  # superseded run would only hold matrix rows on the runner pool for an obsolete commit.
-  cancel-in-progress: true
+  group: sailbandwidth-release-handoff-experiment-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Validated on the experiment across M890P CX8 and 810E EIC. Workers verify
+  # the installed SDK against the producer handoff before starting any Case.
+  DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:f0ad0a13b1c5723c0a5af87a6f06a82f79bd20a499088a320ee210068318c367
+  SMOKE_NAS_PREFIX: sailbandwidth-smoke
+  SMOKE_DATASET: vpipe-review
+  SMOKE_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+  PRODUCER_RUN: ${{ github.run_id }}
+  PRODUCER_ATTEMPT: ${{ github.run_attempt }}
+  PRODUCER_HEAD: ${{ github.sha }}
+  XLSXWRITER_WHEEL: xlsxwriter-3.2.9-py3-none-any.whl
+  XLSXWRITER_SHA256: 9a5db42bc5dff014806c58a20b9eae7322a134abb6fce3c92c181bfb275ec5b3
 
 jobs:
   # Expand the OS x HGGCRT matrix and resolve the artifact label once, so every downstream
   # job and the run summary stay consistent even across re-runs.
   prepare:
+    if: >-
+      github.repository == 't-head/sailbandwidth' &&
+      github.ref == 'refs/heads/test/sailbandwidth-vpipe-handoff-review' &&
+      github.event_name == 'workflow_dispatch'
     name: Prepare build matrix
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 10
@@ -145,13 +60,11 @@ jobs:
       - name: Resolve matrix and artifact version
         id: matrix
         shell: bash
-        # `inputs` is only populated for workflow_dispatch/workflow_call; for push events it
-        # is an empty string, so every input needs a `||` fallback matching its declared default.
         env:
-          OS_VERSIONS: ${{ inputs.os_versions || '["ubuntu2004","ubuntu2204","ubuntu2404","alios7","alios8","alinux3","alinux4"]' }}
-          HGGCRT_VERSIONS: ${{ inputs.hggcrt_versions || '["12","13"]' }}
-          ARTIFACT_VERSION: ${{ inputs.artifact_version || '' }}
-          MAX_PARALLEL: ${{ inputs.max_parallel || '8' }}
+          OS_VERSIONS: '["ubuntu2404"]'
+          HGGCRT_VERSIONS: '["13"]'
+          ARTIFACT_VERSION: ''
+          MAX_PARALLEL: '1'
         run: |
           python3 - <<'PY'
           import json
@@ -406,10 +319,10 @@ jobs:
       sdk_url: ${{ matrix.sdk_url }}
       sdk_name: ${{ matrix.sdk_name }}
       pkg_name: ${{ matrix.pkg_name }}
-      DAILY_HANDOFF: ${{ github.event_name == 'schedule' && github.repository == 't-head/sailbandwidth' && matrix.os == 'ubuntu2404' && matrix.hggcrt == '13' }}
+      DAILY_HANDOFF: ${{ matrix.os == 'ubuntu2404' && matrix.hggcrt == '13' }}
       # Passed to build.sh as --cpu_num; 0 means "as many make jobs as cores", which keeps the
       # 8 vCPU runner busy without the unbounded `make -j` fallback build.sh uses otherwise.
-      cpu: ${{ inputs.cpu_num || '0' }}
+      cpu: '0'
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -588,8 +501,7 @@ jobs:
       - name: Upload the tarball as run artifact
         uses: actions/upload-artifact@v4
         with:
-          # Fixed per row: the artifact name is the only thing the transfer-back call knows, and a
-          # name without a run suffix keeps the published file name stable (<pkg_name>.zip).
+          # Match the artifact name consumed by the daily hardware test.
           name: ${{ matrix.pkg_name }}
           # A re-run of the same run re-uploads this very name, which v4 rejects unless it may
           # replace; each row has its own name, so nothing is overwritten across rows.
@@ -598,12 +510,11 @@ jobs:
           path: ${{ matrix.output_dir }}/${{ matrix.pkg_name }}.tar.gz
           if-no-files-found: error
           compression-level: 0
-          retention-days: 30
+          retention-days: 7
 
       - name: Record daily test handoff for Ubuntu 24.04 / HGGCRT 13
         id: daily-handoff
         if: env.DAILY_HANDOFF == 'true'
-        continue-on-error: true
         env:
           BUILD_REVISION: ${{ needs.prepare.outputs.slot_commit || github.sha }}
         run: |
@@ -618,105 +529,271 @@ jobs:
 
       - name: Upload daily test handoff separately from the release package
         if: steps.daily-handoff.outcome == 'success'
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: sailbandwidth-daily-handoff-${{ github.run_attempt }}
           path: ${{ env.DAILY_HANDOFF_DIR }}/daily.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
-  # One transfer-back call per OS / HGGCRT row. The reusable workflow publishes the row artifact
-  # as the zip it already is, so a consumer downloads <pkg_name>.zip and unpacks the single
-  # <pkg_name>.tar.gz inside it.
-  upload:
-    name: Transfer back ${{ matrix.os }} (hggcrt${{ matrix.hggcrt }})
-    needs: [prepare, build]
-    # A failed row must not keep the other OS / HGGCRT combinations away from the artifact server:
-    # the rows that did build are still transferred, and a row whose artifact is missing fails
-    # here instead of being skipped silently.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
-    # The called workflow downloads the artifact with the token of this job, so the scope it needs
-    # is granted on this side: a called workflow can narrow permissions but never add them.
-    permissions:
-      contents: read
-      actions: read
+  report-support:
+    name: Verify the reporting wheel on CPU
+    needs: prepare
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify the pinned wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel="$RUNNER_TEMP/$XLSXWRITER_WHEEL"
+          url="https://files.pythonhosted.org/packages/3a/0c/3662f4a66880196a590b202f0db82d919dd2f89e99a27fadef91c4a33d41/$XLSXWRITER_WHEEL"
+          curl --fail --silent --show-error --proto '=https' --connect-timeout 10 \
+            --max-time 60 --retry 3 --retry-all-errors --retry-max-time 180 --output "$wheel" "$url"
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+      - name: Upload the verified report dependency
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailbandwidth-daily-report-dependency-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.XLSXWRITER_WHEEL }}
+          if-no-files-found: error
+          retention-days: 7
+
+  stage:
+    name: Stage the existing Ubuntu 24.04 / HGGCRT 13 release package
+    needs: [prepare, build, report-support]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 30
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      WORKER_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
+    outputs:
+      matrix: ${{ steps.stage.outputs.matrix }}
+      revision: ${{ steps.stage.outputs.revision }}
+      archive_sha: ${{ steps.stage.outputs.archive_sha }}
+      sdk: ${{ steps.stage.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the producer attempt's handoff
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth-daily-handoff-${{ env.PRODUCER_ATTEMPT }}
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PRODUCER_RUN }}
+          path: ${{ runner.temp }}/sailbandwidth-release-handoff
+      - name: Download the release tarball from that run
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth_hggcrt13_ubuntu2404
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PRODUCER_RUN }}
+          path: ${{ runner.temp }}/sailbandwidth-release-package
+      - name: Download the verified reporting wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: sailbandwidth-daily-report-dependency-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sailbandwidth-report-deps
+      - id: stage
+        name: Verify producer identity and generate the focused NAS selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          phase='private staging setup'
+          private_stage=''
+          trap 'rc=$?; if [[ -n $private_stage ]]; then rm -rf -- "$private_stage"; fi; if (( rc != 0 )); then echo "::error::Daily stage failed during $phase; see private diagnostics when available." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          private_stage=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-stage.XXXXXX")
+          stage_log="$private_stage/stage.log"
+          exec > "$stage_log" 2>&1
+          phase='NAS configuration (set the three SAILBANDWIDTH_NAS Actions secrets)'
+          : "${WORKER_NAS_MOUNT:?}" "${SMOKE_NAS_MOUNT:?}" "${SMOKE_NAS_SUBDIR:?}"
+          archive="$RUNNER_TEMP/sailbandwidth-release-package/sailbandwidth_hggcrt13_ubuntu2404.tar.gz"
+          metadata="$RUNNER_TEMP/sailbandwidth-release-handoff/daily.json"
+          wheel="$RUNNER_TEMP/sailbandwidth-report-deps/$XLSXWRITER_WHEEL"
+          verified="$private_stage/verified"
+          mkdir -- "$verified"
+          phase='producer handoff and archive SHA-256 verification'
+          observed=$(python3 -S -B tests/nightly/daily_handoff.py restore \
+            --archive "$archive" --metadata "$metadata" --run-id "$PRODUCER_RUN" \
+            --attempt "$PRODUCER_ATTEMPT" --output "$verified")
+          read -r revision archive_sha sdk <<< "$observed"
+          phase='producer revision verification'
+          test "$revision" = "$PRODUCER_HEAD"
+          phase='verified producer revision checkout'
+          git checkout --detach "$revision"
+          phase='report dependency SHA-256 verification'
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+          phase='NAS preparation'
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          umask 022
+          mkdir -- "$root"
+          mkdir -- "$root/cache"
+          install -d -m 1777 "$root/results" "$root/scratch" "$root/logs" "$root/nas-probes"
+          cat "$stage_log" > "$root/logs/stage.log"
+          exec >> "$root/logs/stage.log" 2>&1
+          phase='cache publication and selection'
+          install -m 644 "$verified/build.json" "$verified/openmpi.version" "$wheel" "$root/"
+          install -m 644 "$metadata" "$root/daily.json"
+          python3 -S -B tests/nightly/smoke_ci.py write-nas-challenge "$root"
+          python3 -S -B tests/nightly/build_cache.py publish --archive "$archive" \
+            --identity "$root/build.json" --cache "$root/cache/$archive_sha"
+          python3 -S -B tests/nightly/cases.py --dataset vpipe-review --output "$root/selection" >/dev/null
+          matrix=$(python3 -S -B tests/nightly/smoke_ci.py matrix "$root/selection" --dataset vpipe-review)
+          {
+            printf 'revision=%s\narchive_sha=%s\nsdk=%s\n' "$revision" "$archive_sha" "$sdk"
+            printf '%s\n' "$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  execute:
+    name: Execute Vpipe review smoke (${{ matrix.id }})
+    needs: stage
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: ${{ matrix.job_timeout_minutes }}
     strategy:
       fail-fast: false
-      # Transfers are cheap next to a compile, so the cap only keeps the parallel uploads from
-      # swamping the destination; it reuses the build input instead of adding another one.
-      max-parallel: ${{ fromJSON(needs.prepare.outputs.max_parallel) }}
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    uses: t-head/ci-infra/.github/workflows/upload-artifact-properties.yml@main
-    with:
-      artifact_name: ${{ matrix.pkg_name }}
-      # comm.<ref>-<stamp>: one destination directory per run, shared by every row.
-      version: comm.${{ needs.prepare.outputs.ref_slug }}-${{ needs.prepare.outputs.upload_stamp }}
-      package_type: binary
-      package_name: sailbandwidth
-      package_version: main
-      # Per-row properties, so a query can pick one OS / runtime family out of the directory.
-      os: ${{ matrix.os }}
-      runtime: HGGCRT ${{ matrix.hggcrt }}
-      # branch, tag, commit, log_url, run_id and run_attempt are derived from the caller context;
-      # the note is the one-key JSON comment that names the source the item was built from and the
-      # SDK it was built against, which is what an artifact page shows for a package.
-      extra_info: ${{ matrix.extra_info }}
-      template_repository: t-head/ci-infra
-      template_ref: main
-    secrets:
-      release_username: ${{ secrets.RELEASE_USERNAME }}
-      release_token: ${{ secrets.RELEASE_TOKEN }}
-
-  summary:
-    name: Build summary
-    needs: [prepare, build, upload]
-    if: always()
-    runs-on: x86-ubuntu2404-8-32
-    timeout-minutes: 10
+      matrix: ${{ fromJSON(needs.stage.outputs.matrix) }}
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NODES: ${{ matrix.nodes }}
+      SMOKE_GROUP: ${{ matrix.id }}
+      SMOKE_BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
+      DAILY_BUILD_SDK: ${{ needs.stage.outputs.sdk }}
     steps:
-      - name: Write matrix summary
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.stage.outputs.revision }}
+          persist-credentials: false
+      - name: Allocate PPUs and run the group
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.DAILY_RUNTIME_IMAGE }}
+          nnodes: ${{ matrix.nodes == 1 && '0' || '2' }}
+          nproc_per_node: ${{ matrix.cards_per_node }}
+          node_selector: ${{ matrix.node_selector }}
+          rack_policy: ${{ matrix.rack_policy }}
+          launch_mode: ${{ matrix.nodes == 2 && 'master' || 'each-node' }}
+          namespace: ppu-sched
+          timeout_minutes: ${{ matrix.cluster_timeout_minutes }}
+          host_volumes: /dev/infiniband:/dev/infiniband
+          container_options: |
+            privileged: true
+            host_network: true
+            dns_policy: ClusterFirstWithHostNet
+          setup_command: |
+            bash "${SOURCE_DIR:-/workspace/source}/tests/nightly/smoke_ci.sh" setup
+          command: |
+            bash "${SOURCE_DIR:-/workspace/source}/tests/nightly/smoke_ci.sh" run
+
+  report:
+    name: Reconcile nightly cases and write per-platform Excel reports
+    needs: [stage, execute]
+    if: ${{ !cancelled() && needs.stage.result == 'success' }}
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 30
+    env:
+      SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
+      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      BUILD_REVISION: ${{ needs.stage.outputs.revision }}
+      BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
+      BUILD_SDK: ${{ needs.stage.outputs.sdk }}
+      EXECUTION_RESULT: ${{ needs.execute.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.stage.outputs.revision }}
+          persist-credentials: false
+      - id: report
+        name: Retain detailed reports on NAS and publish only status totals
         shell: bash
-        env:
-          MATRIX_JSON: ${{ needs.prepare.outputs.matrix }}
-          PREPARE_RESULT: ${{ needs.prepare.result }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          REF_SLUG: ${{ needs.prepare.outputs.ref_slug }}
-          UPLOAD_STAMP: ${{ needs.prepare.outputs.upload_stamp }}
-          SLOT_COMMIT: ${{ needs.prepare.outputs.slot_commit }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          UPLOAD_RESULT: ${{ needs.upload.result }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          exec 3>&2
+          phase='NAS access'
+          report_deps=''
+          trap 'rc=$?; if [[ -n $report_deps ]]; then rm -f -- "$report_deps/$XLSXWRITER_WHEEL"; rmdir -- "$report_deps" || true; fi; if (( rc != 0 )); then echo "::error::Daily report failed during $phase; see private diagnostics when available." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          exec >> "$root/logs/report.log" 2>&1
+          phase='identity verification'
+          expected=$(python3 -S -B tests/nightly/daily_handoff.py verify-staged "$root" \
+            --run-id "$PRODUCER_RUN" --attempt "$PRODUCER_ATTEMPT")
+          test "$expected" = "$BUILD_REVISION $BUILD_SHA $BUILD_SDK"
+          report_deps=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-report.XXXXXX")
+          wheel="$report_deps/$XLSXWRITER_WHEEL"
+          install -m 600 "$root/$XLSXWRITER_WHEEL" "$wheel"
+          printf '%s  %s\n' "$XLSXWRITER_SHA256" "$wheel" | sha256sum --check --strict
+          phase='worker evidence and result reconciliation'
+          nas_rc=0
+          python3 -S -B tests/nightly/smoke_ci.py verify-nas-probes "$root" --dataset vpipe-review \
+            > "$root/logs/nas-probes.log" 2>&1 || nas_rc=$?
+          if [ "$nas_rc" != 0 ]; then
+            echo '::error::Worker NAS or PPU checks failed; see the retained diagnostics.' >&3
+          fi
+          rc=0
+          PYTHONPATH="$wheel" python3 -S -B tests/nightly/report.py \
+            --selection "$root/selection" --results "$root/results" --identity "$root/build.json" \
+            --output "$root/reports" --excel > "$root/logs/reconciliation.log" 2>&1 || rc=$?
+          if [ -f "$root/reports/summary.json" ]; then
+            python3 -S -B tests/nightly/smoke_ci.py public-summary "$root/reports/summary.json" --dataset vpipe-review \
+              > "$RUNNER_TEMP/sailbandwidth-daily-summary.json"
+            cat "$RUNNER_TEMP/sailbandwidth-daily-summary.json" >&3
+          fi
+          test "$nas_rc" = 0 && test "$rc" = 0 && test "$EXECUTION_RESULT" = success
+      - name: Reclaim the build cache after successful execution and reconciliation
+        if: ${{ success() && needs.execute.result == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          trap 'rc=$?; if (( rc != 0 )); then echo "::error::Could not reclaim the run build cache; see the retained diagnostics." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          exec >> "$root/logs/report.log" 2>&1
+          python3 -S -B tests/nightly/build_cache.py reclaim --run-root "$root"
+      - name: Verify cache removal and retained private evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&2
+          trap 'rc=$?; if (( rc != 0 )); then echo "::error::Cache or report retention verification failed." >&3; fi' EXIT
+          exec > /dev/null 2>&1
+          root=$(bash tests/nightly/smoke_ci.sh nas-run)
+          test ! -e "$root/cache"
+          test -s "$root/reports/m890p-cx8.xlsx"
+          test -s "$root/reports/summary.json"
+          python3 -S -B - "$root" <<'PYTHON'
           import json
-          import os
+          from pathlib import Path
+          import sys
 
-          env = os.environ
-          ref_slug = env.get("REF_SLUG") or "unknown"
-          stamp = env.get("UPLOAD_STAMP") or "unknown"
-          # Every row lands in this one directory, so it is reported once instead of per row.
-          upload_dir = f"`comm.{ref_slug}-{stamp}/`" if stamp != "unknown" else "n/a"
-          print("### sailbandwidth build artifacts\n")
-          print("| item | value |\n| --- | --- |")
-          print(f"| label | {env.get('VERSION') or 'n/a'} |")
-          print(f"| upload directory | {upload_dir} |")
-          print(f"| built commit | `{env.get('SLOT_COMMIT') or 'triggered commit'}` |")
-          print(f"| artifacts | [run {env.get('RUN_ID', '')}, attempt {env.get('RUN_ATTEMPT', '')}]({env.get('RUN_URL', '')}) |")
-          print(f"| prepare | {env.get('PREPARE_RESULT', '')} |")
-          print(f"| build | {env.get('BUILD_RESULT', '')} |")
-          print(f"| transfer back | {env.get('UPLOAD_RESULT', '')} |")
-
-          raw = env.get("MATRIX_JSON") or ""
-          if not raw:
-              print("\nNo matrix was generated.")
-              raise SystemExit(0)
-          entries = json.loads(raw).get("include", [])
-          print("\n| os | hggcrt | github artifact | uploaded zip | image |")
-          print("| --- | --- | --- | --- | --- |")
-          for entry in entries:
-              print(f"| {entry['os']} | {entry['hggcrt']} | `{entry['pkg_name']}` | "
-                    f"`{entry['pkg_name']}.zip` | `{entry['image']}` |")
-          PY
+          root = Path(sys.argv[1])
+          result_path, = (root / "results").glob("*/m890p-functional/test_op_sailbandwidth_vpipeid/result.json")
+          data = json.loads(result_path.read_text(encoding="utf-8"))
+          if (data["status"], data["metric_count"], data["detail"].count("TMA is not implemented on PPU")) != (
+                  "PASSED", 1184, 6):
+              raise SystemExit(1)
+          if not result_path.with_name("raw.log").is_file():
+              raise SystemExit(1)
+          PYTHON
+          echo 'Verified six expected TMA skips, 1184 measurements, retained reports, and reclaimed build cache.' >&3
+      - name: Upload non-sensitive status totals
+        if: ${{ !cancelled() && steps.report.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailbandwidth-vpipe-review-summary-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sailbandwidth-daily-summary.json
+          if-no-files-found: ignore
+          retention-days: 90
