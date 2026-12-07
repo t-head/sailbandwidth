@@ -239,12 +239,13 @@ void Output::addTestcaseResults(const PeerValueMatrix<double> &bandwidthValues, 
 void Output::displayUtilizationRatioMatrix(const PeerValueMatrix<double> &bandwidthValues,
                                            bool isMultiTest,
                                            const std::string &prefix,
+                                           const ReadCeUtilizationPlan &readCePlan,
                                            const std::string &suffix) {
     if (gSettings.displayUR) {
         PeerValueMatrix<double> bandwidthURValues(bandwidthValues.m_rows,
                                                   bandwidthValues.m_columns,
                                                   bandwidthValues.key);
-        if (computeUR(bandwidthValues, bandwidthURValues, isMultiTest)) {
+        if (computeUR(bandwidthValues, bandwidthURValues, isMultiTest, readCePlan)) {
             Output::addTestcaseResults(bandwidthURValues, prefix + suffix);
         } else {
             // output->recordWarning("Failed to get singleDieMinPath. The icnlink number is set as 1 by default.");

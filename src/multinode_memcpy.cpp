@@ -393,6 +393,7 @@ MemcpyDispatchInfo NodeHelperMulti::dispatchMemcpy(const std::vector<const Memcp
     std::vector<const MemcpyBuffer*> srcNodes;
     std::vector<const MemcpyBuffer*> dstNodes;
     std::vector<HGcontext> contexts;
+    std::vector<size_t> verifyChunkIndices;
 
     for (int i = 0; i < srcNodesUnfiltered.size(); i++) {
         // prefer source context
@@ -406,11 +407,12 @@ MemcpyDispatchInfo NodeHelperMulti::dispatchMemcpy(const std::vector<const Memcp
         }
     }
 
-    for (int i = 0; i < srcNodesUnfiltered.size(); i++) {
+    for (size_t i = 0; i < srcNodesUnfiltered.size(); i++) {
         if (ranksUnfiltered[i] == worldRank) {
             srcNodes.push_back(srcNodesUnfiltered[i]);
             dstNodes.push_back(dstNodesUnfiltered[i]);
             contexts.push_back(contextsUnfiltered[i]);
+            verifyChunkIndices.push_back(i);
         }
     }
 
@@ -419,7 +421,7 @@ MemcpyDispatchInfo NodeHelperMulti::dispatchMemcpy(const std::vector<const Memcp
         rankOfFirstMemcpy = ranksUnfiltered[0];
     }
 
-    return MemcpyDispatchInfo(p2pType, gSettings.isSingleDie, contexts, srcNodes, dstNodes, ranksUnfiltered);
+    return MemcpyDispatchInfo(p2pType, gSettings.isSingleDie, contexts, srcNodes, dstNodes, ranksUnfiltered, verifyChunkIndices);
 }
 
 double NodeHelperMulti::calculateTotalBandwidth(double totalTime, double totalSize, size_t loopCount) {

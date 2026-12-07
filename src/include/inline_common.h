@@ -204,7 +204,8 @@ inline int getDeviceIndexByUuid(const std::string& uuid, int deviceCount) {
     return -1;
 }
 
-inline bool computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueMatrix<double> &bandwidthURValues, bool isMultiTest)
+inline bool computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueMatrix<double> &bandwidthURValues,
+                      bool isMultiTest, const ReadCeUtilizationPlan &readCePlan = {})
 {
     for (int r = 0; r < bandwidthURValues.m_rows; ++r) {
         for (int c = 0; c < bandwidthURValues.m_columns; ++c) {
@@ -215,7 +216,7 @@ inline bool computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueM
             if (!bw) continue;
 
             int icnTotalBW = 1;
-            if (!getIcnTotalBW(r, c, bandwidthValues.key, &icnTotalBW, isMultiTest)) return false;
+            if (!getIcnTotalBW(r, c, bandwidthValues.key, &icnTotalBW, isMultiTest, readCePlan)) return false;
 
             bandwidthURValues.value(r, c) = (*bw / (double)icnTotalBW) * 100.0;
         }

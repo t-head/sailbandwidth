@@ -185,7 +185,7 @@ The following are the most commonly used options controlling PPU-specific copy b
 | `--nBlocks <n>` | -1 (auto) | Block count for the SM bulk-copy kernel |
 | `--nThreads <n>` | -1 (auto) | Thread count for the SM bulk-copy kernel |
 | `--displayUR` | off | Print bandwidth utilization-ratio matrices for D2D testcases |
-| `--enableSplitSizeReadOptimize` | on | Split CE read commands across ICN links in `all_to_one_read_ce` and `one_to_all_read_ce` |
+| `--enableSplitSizeReadOptimize` | on | Split CE read commands across ICN links in single-node and multinode device-to-device tests (including bidirectional), `all_to_one_read_ce`, and `one_to_all_read_ce` |
 
 ### Data verification and fault injection
 

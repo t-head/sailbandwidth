@@ -23,6 +23,25 @@
 #include <mpi.h>
 #include "multinode_memcpy.h"
 
+namespace {
+int getMultinodeReadCeSplitCount() {
+    if (!isReadCeSplitEnabled(true)) return 1;
+
+    const int remoteType = static_cast<int>(detectIcnRemoteType(localDevice));
+    std::vector<int> remoteTypes(worldRank == 0 ? worldSize : 0);
+    ASSERT(MPI_Gather(&remoteType, 1, MPI_INT, remoteTypes.data(), 1, MPI_INT, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
+
+    int splitCount = 1;
+    if (worldRank == 0) {
+        std::vector<int> ranks(worldSize);
+        for (int rank = 0; rank < worldSize; ++rank) ranks[rank] = rank;
+        splitCount = getReadCeSplitCount(true, remoteTypes, ranks, "ranks");
+    }
+    ASSERT(MPI_Bcast(&splitCount, 1, MPI_INT, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
+    return splitCount;
+}
+}
+
 // ============================================================================
 // MultinodeDeviceToDeviceTransfer
 // ============================================================================
@@ -45,9 +64,21 @@ ContextPreference MultinodeDeviceToDeviceTransfer::getContextPreference() const 
 }
 
 void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long long loopCount) {
+    const int readCeSplitCount = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? getMultinodeReadCeSplitCount() : 1;
+    const auto splitSizes = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? splitReadSize(size, readCeSplitCount)
+        : std::vector<unsigned long long>{size};
+    if (splitSizes.empty()) return;
+
     PeerValueMatrix<double> bandwidthValues(worldSize, worldSize, key);
     MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(),
-                                   new NodeHelperMulti(), getContextPreference());
+                                   new NodeHelperMulti(), getContextPreference(),
+                                   splitSizes.size() > 1 ? MemcpyOperation::TOTAL_BW : MemcpyOperation::USE_FIRST_BW);
+
+    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
+        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
+    }
 
     auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
 
@@ -55,21 +86,30 @@ void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long
         int srcDeviceId = pair.first;
         int peerDeviceId = pair.second;
 
-        MultinodeDeviceBufferUnicast srcNode(size, srcDeviceId);
-        MultinodeDeviceBufferUnicast peerNode(size, peerDeviceId);
-
-        if (accessType_ == AccessType::Read) {
-            // swap src and peer nodes, but use srcNodes (the copy's destination) context
-            bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(peerNode, srcNode);
-        } else {
-            bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(srcNode, peerNode);
+        std::vector<std::unique_ptr<MultinodeDeviceBufferUnicast>> buffers;
+        std::vector<const MemcpyBuffer*> srcNodes, peerNodes;
+        for (auto splitSize : splitSizes) {
+            auto srcNode = std::make_unique<MultinodeDeviceBufferUnicast>(splitSize, srcDeviceId);
+            auto peerNode = std::make_unique<MultinodeDeviceBufferUnicast>(splitSize, peerDeviceId);
+            if (accessType_ == AccessType::Read) {
+                // The destination owns the read execution context.
+                srcNodes.push_back(peerNode.get());
+                peerNodes.push_back(srcNode.get());
+            } else {
+                srcNodes.push_back(srcNode.get());
+                peerNodes.push_back(peerNode.get());
+            }
+            buffers.push_back(std::move(srcNode));
+            buffers.push_back(std::move(peerNode));
         }
+        bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(srcNodes, peerNodes);
     }
 
     recordStability(bandwidthValues, memcpyInstance);
     std::string label = buildOutputLabel();
     output->addTestcaseResults(bandwidthValues, label);
-    output->displayUtilizationRatioMatrix(bandwidthValues, true, label.substr(0, label.find(" bandwidth (GB/s)")));
+    output->displayUtilizationRatioMatrix(bandwidthValues, true, label.substr(0, label.find(" bandwidth (GB/s)")),
+                                          ReadCeUtilizationPlan{static_cast<int>(splitSizes.size()), false});
 }
 
 MemcpyInitiator* MultinodeDeviceToDeviceTransfer::createMemcpyInitiator() const {
@@ -142,6 +182,13 @@ ContextPreference MultinodeDeviceToDeviceBidirTransfer::getContextPreference() c
 }
 
 void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned long long loopCount) {
+    const int readCeSplitCount = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? getMultinodeReadCeSplitCount() : 1;
+    const auto splitSizes = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? splitReadSize(size, readCeSplitCount)
+        : std::vector<unsigned long long>{size};
+    if (splitSizes.empty()) return;
+
     std::string suffix = (accessType_ == AccessType::Read) ? "read" : "write";
     PeerValueMatrix<double> bandwidthValues1(worldSize, worldSize, key + "_" + suffix + "1");
     PeerValueMatrix<double> bandwidthValues2(worldSize, worldSize, key + "_" + suffix + "2");
@@ -151,25 +198,40 @@ void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned
                                    new NodeHelperMulti(), getContextPreference(),
                                    MemcpyOperation::VECTOR_BW);
 
+    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
+        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
+    }
+
     auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
 
     cachedPairLoop(pairs, bandwidthValues1, bandwidthValues2, bandwidthValuesTotal,
         [&](int srcDeviceId, int peerDeviceId) -> std::vector<double> {
-            MultinodeDeviceBufferUnicast src1(size, srcDeviceId), src2(size, srcDeviceId);
-            MultinodeDeviceBufferUnicast peer1(size, peerDeviceId), peer2(size, peerDeviceId);
-
-            std::vector<const MemcpyBuffer*> srcNodes;
-            std::vector<const MemcpyBuffer*> peerNodes;
-            if (accessType_ == AccessType::Read) {
-                // swap src and peer nodes, but use srcNodes (the copy's destination) context
-                srcNodes = {&peer1, &src2};
-                peerNodes = {&src1, &peer2};
-            } else {
-                srcNodes = {&src1, &peer2};
-                peerNodes = {&peer1, &src2};
+            std::vector<std::unique_ptr<MultinodeDeviceBufferUnicast>> buffers;
+            std::vector<const MemcpyBuffer*> srcNodes(2 * splitSizes.size());
+            std::vector<const MemcpyBuffer*> peerNodes(2 * splitSizes.size());
+            for (size_t i = 0; i < splitSizes.size(); i++) {
+                auto src1 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], srcDeviceId);
+                auto src2 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], srcDeviceId);
+                auto peer1 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], peerDeviceId);
+                auto peer2 = std::make_unique<MultinodeDeviceBufferUnicast>(splitSizes[i], peerDeviceId);
+                if (accessType_ == AccessType::Read) {
+                    srcNodes[i] = peer1.get();
+                    peerNodes[i] = src1.get();
+                    srcNodes[splitSizes.size() + i] = src2.get();
+                    peerNodes[splitSizes.size() + i] = peer2.get();
+                } else {
+                    srcNodes[i] = src1.get();
+                    peerNodes[i] = peer1.get();
+                    srcNodes[splitSizes.size() + i] = peer2.get();
+                    peerNodes[splitSizes.size() + i] = src2.get();
+                }
+                buffers.push_back(std::move(src1));
+                buffers.push_back(std::move(src2));
+                buffers.push_back(std::move(peer1));
+                buffers.push_back(std::move(peer2));
             }
 
-            return memcpyInstance.doMemcpyVector(srcNodes, peerNodes);
+            return memcpyInstance.doMemcpyVector(srcNodes, peerNodes, splitSizes.size());
         });
 
     std::string suffix1 = (accessType_ == AccessType::Read) ? "Read1" : "Write1";
@@ -179,7 +241,8 @@ void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned
     output->addTestcaseResults(bandwidthValues2, buildOutputLabel(suffix2));
     std::string totalLabel = buildOutputLabel("Total");
     output->addTestcaseResults(bandwidthValuesTotal, totalLabel);
-    output->displayUtilizationRatioMatrix(bandwidthValuesTotal, true, totalLabel.substr(0, totalLabel.find(" bandwidth (GB/s)")));
+    output->displayUtilizationRatioMatrix(bandwidthValuesTotal, true, totalLabel.substr(0, totalLabel.find(" bandwidth (GB/s)")),
+                                          ReadCeUtilizationPlan{static_cast<int>(splitSizes.size()), false});
 }
 
 MemcpyInitiator* MultinodeDeviceToDeviceBidirTransfer::createMemcpyInitiator() const {

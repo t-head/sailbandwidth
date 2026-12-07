@@ -29,6 +29,65 @@ bool ppuVpipeIdEnable = true;
 bool ppuVpipeIdEnable = false;
 #endif
 
+IcnReadConfig getReadCeConfig() {
+    IcnReadConfig config;
+    config.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
+    if (ppuVpipeIdEnable && !gSettings.disableVm && sm >= 89) {
+        config.enableVpipeIdReadOptimize = gSettings.enableVpipeIdReadOptimize;
+        config.useSingleLinkForIcnRead = gSettings.useSingleLinkForIcnRead;
+    }
+    return config;
+}
+
+bool isReadCeSplitEnabled(bool isMultinode, bool isAggregate) {
+    if (gSettings.disableVm) return false;
+    if (sm < 89 && !isAggregate) return false;
+
+    const auto config = getReadCeConfig();
+    if (!isMultinode && config.useSingleLinkForIcnRead) return false;
+    const bool vpipeSplitTrigger = isAggregate
+        ? (ppuVpipeIdEnable && gSettings.enableVpipeIdReadOptimize)
+        : (!isMultinode && config.enableVpipeIdReadOptimize);
+    return config.enableSplitSizeReadOptimize || vpipeSplitTrigger;
+}
+
+int getReadCeSplitCount(bool isMultinode, const std::vector<int>& remoteTypes,
+                       const std::vector<int>& endpointIds, const char* endpointName, bool isAggregate) {
+    if (!isReadCeSplitEnabled(isMultinode, isAggregate) || remoteTypes.empty()) return 1;
+
+    const int switchType = static_cast<int>(sailbandwidthIcnRemoteType::Switch);
+    const int directType = static_cast<int>(sailbandwidthIcnRemoteType::DirectPPU);
+    const bool consistent = std::all_of(remoteTypes.begin(), remoteTypes.end(), [&](int type) {
+        return (type == switchType || type == directType) && type == remoteTypes.front();
+    });
+    if (!consistent) {
+        std::stringstream warnmsg;
+        warnmsg << "CE read ICN topology check inconclusive (Unknown or mixed Switch/DirectPPU); falling back to unsplit CE read.\n";
+        const char* typeNames[] = {"Unknown", "DirectPPU", "Switch"};
+        for (int type = 0; type <= switchType; ++type) {
+            if (std::find(remoteTypes.begin(), remoteTypes.end(), type) == remoteTypes.end()) continue;
+            warnmsg << typeNames[type] << " " << endpointName << ":";
+            for (size_t i = 0; i < remoteTypes.size(); ++i) {
+                if (remoteTypes[i] == type) warnmsg << " " << endpointIds[i];
+            }
+            warnmsg << "\n";
+        }
+        RecordWarning(warnmsg);
+        return 1;
+    }
+
+    return remoteTypes.front() == switchType ? PPU_ICN_LINK_PER_DIE() : 1;
+}
+
+std::vector<unsigned long long> splitReadSize(unsigned long long size, int splitCount) {
+    if (size == 0) return {};
+    ASSERT(splitCount > 0);
+    if (size < static_cast<unsigned long long>(splitCount)) splitCount = static_cast<int>(size);
+    std::vector<unsigned long long> splitSizes(splitCount, size / splitCount);
+    splitSizes.back() += size % splitCount;
+    return splitSizes;
+}
+
 // ppu common helpers
 namespace {
 struct ppuDispatchMask_105 {
@@ -86,15 +145,20 @@ void setCUMask(int dev, const void* func) {
     }
 }
 
-bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, bool isMultiTest) {
+bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, bool isMultiTest,
+                   const ReadCeUtilizationPlan &readCePlan) {
     unsigned int icnSpeed = 50;
     const int nDies = (sm < 89 || gSettings.isSingleDie) ? 1 : 2;
     int minPath = nDies;
     const int minPathEnum = 256;
     const int maxIcnLinks = PPU_ICN_LINK();
 
+    int deviceId = srcDev;
+#ifdef MULTINODE
+    if (isMultiTest) deviceId = localDevice;
+#endif
     hgmlDevice_t srcHandle;
-    if (hgmlDeviceGetHandleByIndex((isMultiTest ? 0 : srcDev), &srcHandle) != HGML_SUCCESS) {
+    if (hgmlDeviceGetHandleByIndex(deviceId, &srcHandle) != HGML_SUCCESS) {
         WARN("Failed to get device handle.");
         return false;
     } else {
@@ -129,6 +193,14 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
             }
             minPath = singleDieMinPath * nDies;
         }
+    } else {
+        // Use the executed CE read plan rather than re-probing topology during reporting.
+        if (!isMultiTest && readCePlan.useSingleLinkForIcnRead) {
+            minPath = 1;
+        } else {
+            const int splitCount = readCePlan.splitCount > 0 ? readCePlan.splitCount : 1;
+            minPath = nDies * splitCount;
+        }
     }
 
     *icnTotalBW = minPath * icnSpeed;
@@ -139,6 +211,12 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
 
 // get icn remote link
 sailbandwidthIcnRemoteType detectIcnRemoteType(unsigned int deviceIndex) {
+    static std::unordered_map<unsigned int, sailbandwidthIcnRemoteType> cachedTypes;
+    auto it = cachedTypes.find(deviceIndex);
+    if (it != cachedTypes.end()) {
+        return it->second;
+    }
+
     sailbandwidthIcnRemoteType result = sailbandwidthIcnRemoteType::Unknown;
     hgmlReturn_t rc = hgmlInit_v2();
     if (rc != HGML_SUCCESS) {
@@ -168,6 +246,9 @@ sailbandwidthIcnRemoteType detectIcnRemoteType(unsigned int deviceIndex) {
     }
     
     hgmlShutdown();
+    if (result != sailbandwidthIcnRemoteType::Unknown) {
+        cachedTypes[deviceIndex] = result;
+    }
     return result;
 }
 
