@@ -102,8 +102,13 @@ class MultinodeDeviceBuffer : public MemcpyBuffer {
 class MultinodeDeviceBufferUnicast : public MultinodeDeviceBuffer {
  private:
     MultinodeMemoryAllocationUnicast MemoryAllocation;
+    HGmemGenericAllocationHandle gidHandle = {};
+    HGdeviceptr gidBuffer = 0;
+    size_t gidAllocationSize = 0;
  public:
-    MultinodeDeviceBufferUnicast(size_t bufferSize, int MPI_rank);
+    MultinodeDeviceBufferUnicast(size_t bufferSize, int MPI_rank, bool useGid = false);
+    ~MultinodeDeviceBufferUnicast() override;
+    HGdeviceptr getGidBuffer() const override;
 };
 
 // MemcpyBuffer containing memory bound to multicast object

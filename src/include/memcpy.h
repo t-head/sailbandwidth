@@ -361,8 +361,8 @@ class MemcpyOperation : public MemoryOperation {
     // Lists of paired nodes will be executed simultaneously
     // context of srcBuffers is preferred (if not host) unless otherwise specified
     P2PType getP2PType() const { return memcpyInitiator->getP2PType(); }
-    std::vector<double> doMemcpyCore(MemcpyDispatchInfo &info);
-    std::vector<double> doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers);
+    std::vector<double> doMemcpyCore(MemcpyDispatchInfo &info, size_t copiesPerResult = 1);
+    std::vector<double> doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, size_t copiesPerResult = 1);
     double doMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers);
     double doMemcpy(const MemcpyBuffer &srcBuffer, const MemcpyBuffer &dstBuffer);
 };

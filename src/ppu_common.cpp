@@ -29,6 +29,38 @@ bool ppuVpipeIdEnable = true;
 bool ppuVpipeIdEnable = false;
 #endif
 
+IcnReadConfig getReadCeConfig() {
+    IcnReadConfig config;
+    config.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
+    if (ppuVpipeIdEnable && !gSettings.disableVm && sm >= 89) {
+        config.enableVpipeIdReadOptimize = gSettings.enableVpipeIdReadOptimize;
+        config.useSingleLinkForIcnRead = gSettings.useSingleLinkForIcnRead;
+    }
+    return config;
+}
+
+std::vector<unsigned long long> splitReadSize(unsigned long long size, ReadCeCaseType caseType) {
+    if (size == 0) return {};
+
+    const bool enabled = gSettings.enableSplitSizeReadOptimize ||
+                         (ppuVpipeIdEnable && gSettings.enableVpipeIdReadOptimize);
+
+    int deviceId = deviceCount - 1;
+#ifdef MULTINODE
+    const bool isMultinode = caseType == ReadCeCaseType::MultinodeDeviceToDevice;
+    if (isMultinode) deviceId = localDevice;
+#endif
+    int splitCount = 1;
+    if (enabled && sm >= 89 && !gSettings.disableVm && deviceId >= 0 &&
+        detectIcnRemoteType(deviceId) == sailbandwidthIcnRemoteType::Switch) {
+        splitCount = PPU_ICN_LINK_PER_DIE();
+    }
+    if (size < static_cast<unsigned long long>(splitCount)) splitCount = static_cast<int>(size);
+    std::vector<unsigned long long> splitSizes(splitCount, size / splitCount);
+    splitSizes.back() += size % splitCount;
+    return splitSizes;
+}
+
 // ppu common helpers
 namespace {
 struct ppuDispatchMask_105 {
@@ -129,6 +161,8 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
             }
             minPath = singleDieMinPath * nDies;
         }
+    } else if (sm >= 89 && gSettings.enableSplitSizeReadOptimize) {
+        minPath = nDies * PPU_ICN_LINK_PER_DIE();
     }
 
     *icnTotalBW = minPath * icnSpeed;

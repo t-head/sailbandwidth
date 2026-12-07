@@ -189,10 +189,41 @@ bool MultinodeDeviceBuffer::isDeviceBuffer() const {
     return true;
 }
 
-MultinodeDeviceBufferUnicast::MultinodeDeviceBufferUnicast(size_t bufferSize, int MPI_rank):
+MultinodeDeviceBufferUnicast::MultinodeDeviceBufferUnicast(size_t bufferSize, int MPI_rank, bool useGid):
     MultinodeDeviceBuffer(bufferSize, MPI_rank),
     MemoryAllocation(bufferSize, MPI_rank) {
     buffer = MemoryAllocation.getBuffer();
+    if (useGid && MPI_rank == worldRank) {
+        HG_ASSERT(hgCtxSetCurrent(getPrimaryCtx()));
+        HGmemAllocationProp prop = {};
+        prop.type = HG_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = localDevice;
+        size_t granularity;
+        HG_ASSERT(hgMemGetAllocationGranularity(&granularity, &prop, HG_MEM_ALLOC_GRANULARITY_MINIMUM));
+        gidAllocationSize = ROUND_UP(bufferSize, granularity);
+        HG_ASSERT(EitTableProvider::hgMemCreateEx(&gidHandle, gidAllocationSize, &prop, HG_MEM_CREATE_COPY_PRIMITIVE));
+        HG_ASSERT(hgMemAddressReserve(&gidBuffer, gidAllocationSize, 0, 0, 0));
+        HG_ASSERT(hgMemMap(gidBuffer, gidAllocationSize, 0, gidHandle, 0));
+        HGmemAccessDesc desc = {};
+        desc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+        desc.location.id = localDevice;
+        desc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        HG_ASSERT(hgMemSetAccess(gidBuffer, gidAllocationSize, &desc, 1));
+    }
+}
+
+MultinodeDeviceBufferUnicast::~MultinodeDeviceBufferUnicast() {
+    if (gidBuffer != 0) {
+        HG_ASSERT(hgCtxSetCurrent(getPrimaryCtx()));
+        HG_ASSERT(hgMemUnmap(gidBuffer, gidAllocationSize));
+        HG_ASSERT(hgMemRelease(gidHandle));
+        HG_ASSERT(hgMemAddressFree(gidBuffer, gidAllocationSize));
+    }
+}
+
+HGdeviceptr MultinodeDeviceBufferUnicast::getGidBuffer() const {
+    return gidBuffer;
 }
 
 MultinodeDeviceBufferMulticast::MultinodeDeviceBufferMulticast(size_t bufferSize, int MPI_rank):

@@ -94,6 +94,16 @@ typedef struct IcnReadConfig {
    int vpipeIdForDie1 = -1;
 } IcnReadConfig;
 
+enum class ReadCeCaseType {
+    DeviceToDevice,
+    MultinodeDeviceToDevice,
+    AllToOne,
+    OneToAll
+};
+
+IcnReadConfig getReadCeConfig();
+std::vector<unsigned long long> splitReadSize(unsigned long long size, ReadCeCaseType caseType);
+
 // vpipe id class
 class EitTableProvider {
  public:
