@@ -314,11 +314,12 @@ class BuildTests(unittest.TestCase):
     def test_reclaim_removes_only_current_or_expired_daily_caches(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
-            names = ("sailbandwidth-daily-100-1", "sailbandwidth-daily-101-2", "sailbandwidth-daily-102-1",
-                     "sailbandwidth-smoke-103-1", "other-daily-104-1", "sailbandwidth-daily-105-1")
+            names = ("100-1", "101-2", "102-1",
+                     "sailbandwidth-smoke-103-1", "other-daily-104-1", "105-1")
             current, expired, fresh, experiment, unrelated, cache_link = [base / name for name in names]
+            other_repository = base / "200-1"
             now = 2_000_000_000
-            for run in (current, expired, fresh, experiment, unrelated, cache_link):
+            for run in (current, expired, fresh, experiment, unrelated, cache_link, other_repository):
                 (run / "reports").mkdir(parents=True)
                 (run / "reports/summary.json").write_text("keep")
                 if run != cache_link:
@@ -326,21 +327,24 @@ class BuildTests(unittest.TestCase):
                     (run / "cache/build.tar.gz").write_text("temporary")
                     stamp = now if run == fresh else now - build_cache.CACHE_RETENTION_SECONDS - 1
                     os.utime(run / "cache", (stamp, stamp))
+                if run in (current, expired, fresh, cache_link):
+                    (run / build_cache.OWNER_FILE).write_text(build_cache.OWNER)
             (cache_link / "cache").symlink_to(experiment / "cache", target_is_directory=True)
-            (base / "sailbandwidth-daily-106-1").symlink_to(experiment, target_is_directory=True)
+            (base / "106-1").symlink_to(experiment, target_is_directory=True)
             build_cache.reclaim_run_cache(current, stale=True, now=now)
             self.assertFalse((expired / "cache").exists())
-            for run in (current, fresh, experiment, unrelated, cache_link):
+            for run in (current, fresh, experiment, unrelated, cache_link, other_repository):
                 self.assertTrue((run / "cache/build.tar.gz").is_file())
             build_cache.reclaim_run_cache(current)
             build_cache.reclaim_run_cache(current)  # Idempotent on missing cache.
             self.assertFalse((current / "cache").exists())
-            for name in names:
-                self.assertEqual((base / name / "reports/summary.json").read_text(), "keep")
+            for run in (base / name for name in names):
+                self.assertEqual((run / "reports/summary.json").read_text(), "keep")
+            self.assertEqual((other_repository / "reports/summary.json").read_text(), "keep")
             with self.assertRaises(ValueError):
                 build_cache.reclaim_run_cache(unrelated)
             with self.assertRaises(ValueError):
-                build_cache.reclaim_run_cache(base / "sailbandwidth-daily-106-1")
+                build_cache.reclaim_run_cache(base / "106-1")
 
     def test_linked_binary_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

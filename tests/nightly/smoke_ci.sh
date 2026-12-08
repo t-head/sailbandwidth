@@ -60,15 +60,13 @@ mpi_interface() {
 nas_run() {
     [[ ${SMOKE_KEY:?} =~ ^[0-9]+-[0-9]+$ ]] || fail 'Invalid nightly run key'
     local mount=${SMOKE_NAS_MOUNT:?} subdir=${SMOKE_NAS_SUBDIR:?} base resolved
-    local prefix=${SMOKE_NAS_PREFIX:-sailbandwidth-smoke}
-    [[ $prefix == sailbandwidth-smoke || $prefix == sailbandwidth-daily ]] || fail 'Invalid NAS run prefix'
     [[ $mount == /* && $mount != / && $mount != */ ]] || fail 'Invalid NAS mount path'
     [[ $subdir =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || fail 'Invalid NAS subdirectory'
     mountpoint -q -- "$mount" || fail 'Nightly NAS mount is not mounted'
     base="$mount/$subdir"
     resolved=$(cd -P -- "$base" 2>/dev/null && pwd -P) || fail 'Nightly NAS subdirectory is missing or inaccessible'
     [[ $resolved == "$base" ]] || fail 'Nightly NAS path must not contain symlink or noncanonical components'
-    printf '%s/%s-%s\n' "$base" "$prefix" "$SMOKE_KEY"
+    printf '%s/%s\n' "$base" "$SMOKE_KEY"
 }
 
 setup_worker() {

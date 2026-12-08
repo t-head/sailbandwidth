@@ -140,29 +140,40 @@ def extract(directory, output, expected):
             path.chmod(0o755)
 
 
-# Only the serialized daily workflow may sweep old run roots. Report, raw
-# results and run identity are siblings of cache and are never deleted here.
-DAILY_ROOT = re.compile(r"sailbandwidth-daily-[1-9][0-9]*-[1-9][0-9]*\Z")
-RUN_ROOT = re.compile(r"sailbandwidth-(?:daily|smoke)-[1-9][0-9]*-[1-9][0-9]*\Z")
+# Only the serialized daily workflow may sweep old run roots. The numeric run
+# directory namespace is shared, so repository ownership is checked explicitly.
+RUN_ROOT = re.compile(r"[1-9][0-9]*-[1-9][0-9]*\Z")
+OWNER_FILE = "run-owner"
+OWNER = "sailbandwidth\n"
 CACHE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
 
+def owned_run(root):
+    try:
+        marker = root / OWNER_FILE
+        return stat.S_ISREG(marker.lstat().st_mode) and marker.read_text(encoding="utf-8") == OWNER
+    except FileNotFoundError:
+        return False
+
+
 def reclaim_run_cache(root, *, stale=False, now=None):
-    pattern = DAILY_ROOT if stale else RUN_ROOT
     # The caller verified the mountpoint. Also refuse aliases and symlinks at
     # the run or cache levels, rather than following them into another run.
-    if not pattern.fullmatch(root.name) or not root.is_absolute() or root != root.resolve():
-        raise ValueError("Expected a canonical SailBandwidth run root")
+    if (not RUN_ROOT.fullmatch(root.name) or not root.is_absolute() or
+            root != root.resolve() or not owned_run(root)):
+        raise ValueError("Expected a canonical SailBandwidth-owned run root")
     if not shutil.rmtree.avoids_symlink_attacks:
         raise OSError("Safe directory removal is not available")
     cutoff = (time.time() if now is None else now) - CACHE_RETENTION_SECONDS
     roots = root.parent.iterdir() if stale else (root,)
     errors = []
     for candidate in roots:
-        if stale and (candidate == root or not pattern.fullmatch(candidate.name)):
+        if stale and (candidate == root or not RUN_ROOT.fullmatch(candidate.name)):
             continue
         try:
             if not stat.S_ISDIR(candidate.lstat().st_mode):
+                continue
+            if not owned_run(candidate):
                 continue
             cache = candidate / "cache"
             info = cache.lstat()

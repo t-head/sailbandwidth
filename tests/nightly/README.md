@@ -92,8 +92,9 @@ reporting dependency (7 days). The existing release artifact retention is
 unchanged. The reporter deletes only the current run's build cache after all
 allocations and reconciliation succeed. If a run fails, is cancelled, or
 cannot clean up, the next successful staging after the cache is seven days old
-reclaims it. The serialized daily workflow only sweeps its own daily cache
-namespace; results, logs and reports are not affected. If daily staging is
+reclaims it. The serialized daily workflow only sweeps numeric run directories
+carrying its repository ownership marker, never other repositories sharing the
+NAS parent; results, logs and reports are not affected. If daily staging is
 stopped, NAS operators can apply the same cache-only policy after active runs
 have ended.
 
