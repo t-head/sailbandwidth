@@ -30,8 +30,16 @@ class SmokeCI(unittest.TestCase):
     def test_daily_nas_settings_use_masked_secrets_instead_of_variables(self):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
         self.assertNotIn("vars.SAILBANDWIDTH_NAS_", workflow)
+        self.assertNotIn("SMOKE_NAS_PREFIX", workflow)
         for setting in ("CONTROLLER_MOUNT", "WORKER_MOUNT", "SUBDIR"):
             self.assertIn(f"secrets.SAILBANDWIDTH_NAS_{setting} }}" + "}", workflow)
+
+    def test_daily_marks_run_ownership_before_reclaiming_shared_numeric_roots(self):
+        workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
+        marker = '''          printf '%s\\n' 'sailbandwidth' > "$root/run-owner"'''
+        reclaim = "build_cache.py reclaim --run-root \"$root\" --stale"
+        self.assertIn(marker, workflow)
+        self.assertLess(workflow.index(marker), workflow.index(reclaim))
 
     def test_cluster_run_masks_controller_mount_without_exporting_it_to_workers(self):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
@@ -234,19 +242,14 @@ class SmokeNAS(unittest.TestCase):
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", SMOKE_NAS_MOUNT=str(mount),
                        SMOKE_KEY="123-2", MOCK_MOUNTED="1")
 
-            def run(subdir, mounted="1", prefix="sailbandwidth-smoke"):
+            def run(subdir, mounted="1"):
                 return subprocess.run(["bash", str(script), "nas-run"], capture_output=True, text=True,
-                                      env=dict(env, SMOKE_NAS_SUBDIR=subdir, MOCK_MOUNTED=mounted,
-                                               SMOKE_NAS_PREFIX=prefix))
+                                      env=dict(env, SMOKE_NAS_SUBDIR=subdir, MOCK_MOUNTED=mounted))
 
             accepted = run("parent/smoke")
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            self.assertEqual(accepted.stdout.strip(), str(base / "sailbandwidth-smoke-123-2"))
+            self.assertEqual(accepted.stdout.strip(), str(base / "123-2"))
             self.assertFalse(Path(accepted.stdout.strip()).exists())
-            daily = run("parent/smoke", prefix="sailbandwidth-daily")
-            self.assertEqual(daily.returncode, 0, daily.stderr)
-            self.assertEqual(daily.stdout.strip(), str(base / "sailbandwidth-daily-123-2"))
-            self.assertIn("Invalid NAS run prefix", run("parent/smoke", prefix="../outside").stderr)
             for subdir in ("../outside", "/parent/smoke", "parent//smoke", "parent/./smoke",
                            "parent/smoke/", "alias", "parent/missing", "parent/\nsmoke"):
                 with self.subTest(subdir=subdir):
@@ -280,13 +283,13 @@ class SmokeNAS(unittest.TestCase):
             mount = base / "private-mount"
             subdir = mount / "private-subdir"
             subdir.mkdir(parents=True)
-            worker_root = subdir / "sailbandwidth-daily-123-1"
+            worker_root = subdir / "123-1"
             worker_root.mkdir()
             mock = base / "mountpoint"
             mock.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
             mock.chmod(0o755)
             env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", SMOKE_NAS_MOUNT=str(mount),
-                       SMOKE_NAS_SUBDIR=subdir.name, SMOKE_NAS_PREFIX="sailbandwidth-daily", SMOKE_KEY="123-1",
+                       SMOKE_NAS_SUBDIR=subdir.name, SMOKE_KEY="123-1",
                        SMOKE_GROUP="m890p-1n-g01", NODE_RANK="0")
             for log_dir in (None, "blocked by a file", "directory"):
                 with self.subTest(log_dir=log_dir):
@@ -322,7 +325,7 @@ class SmokeNAS(unittest.TestCase):
             mount = base / "secret-controller-mount"
             subdir = mount / "secret-controller-subdir"
             subdir.mkdir(parents=True)
-            run_root = subdir / "sailbandwidth-daily-123-1"
+            run_root = subdir / "123-1"
             run_root.write_text("blocks the staged directory")
             commands = {"mountpoint": "", "git": "case $FAIL_FIXTURE:$1 in ancestry:merge-base|checkout:checkout) fail;; esac",
                         "sha256sum": '[ "$FAIL_FIXTURE" != wheel ] || fail'}
@@ -339,7 +342,7 @@ class SmokeNAS(unittest.TestCase):
                               "esac\nprintf '%s\\n' 'revision sha256 sdk'\n", encoding="ascii")
             python.chmod(0o755)
             env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", SMOKE_NAS_MOUNT=str(mount),
-                       SMOKE_NAS_SUBDIR=subdir.name, SMOKE_NAS_PREFIX="sailbandwidth-daily", SMOKE_KEY="123-1",
+                       SMOKE_NAS_SUBDIR=subdir.name, SMOKE_KEY="123-1",
                        WORKER_NAS_MOUNT=str(mount), RUNNER_TEMP=str(base), PRODUCER_RUN="10", PRODUCER_ATTEMPT="1",
                        PRODUCER_HEAD="revision", XLSXWRITER_SHA256="hash", XLSXWRITER_WHEEL="xlsxwriter.whl")
             for stage, failure, label in (

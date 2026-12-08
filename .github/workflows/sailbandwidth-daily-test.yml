@@ -23,7 +23,6 @@ env:
   # Validated on the experiment across M890P CX8 and 810E EIC. Workers verify
   # the installed SDK against the producer handoff before starting any Case.
   DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:f0ad0a13b1c5723c0a5af87a6f06a82f79bd20a499088a320ee210068318c367
-  SMOKE_NAS_PREFIX: sailbandwidth-daily
   SMOKE_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
   PRODUCER_RUN: ${{ github.event.workflow_run.id }}
   PRODUCER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
@@ -143,6 +142,7 @@ jobs:
           root=$(bash tests/nightly/smoke_ci.sh nas-run)
           umask 022
           mkdir -- "$root"
+          printf '%s\n' 'sailbandwidth' > "$root/run-owner"
           mkdir -- "$root/cache"
           install -d -m 1777 "$root/results" "$root/scratch" "$root/logs" "$root/nas-probes"
           cat "$stage_log" > "$root/logs/stage.log"
