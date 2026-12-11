@@ -15,15 +15,18 @@ argparse "$@" <<EOF || exit 1
 parser.add_argument('--rebuild', default=False, action='store_true', help="clean and rebuild")
 parser.add_argument('--build_type', default='rel_sym', type=str, help="Build type: rel_sym (default) or dbg.", choices=['rel_sym', 'dbg'])
 parser.add_argument('--verbose', default=False, action='store_true', help="show more compile message")
-parser.add_argument('--ppu_archs', default='ppu_10,ppu_15', type=str, help="set ppu archs", choices=['ppu_10', 'ppu_15', 'ppu_10,ppu_15'])
+parser.add_argument('--ppu_archs', default='', type=str, help="set comma-separated PPU archs (e.g. ppu_10,ppu_15; default: all-ppu)")
 parser.add_argument('--use_mpi', default=False, action='store_true', help="use mpi to build multinode version of sailbandwidth")
 parser.add_argument('--cpu_num', default=0, type=int, help="specify the number of parallel jobs for make -j (default: use all CPUs)")
 EOF
 
-cmake_option="-DPPU_ARCHS=$PPU_ARCHS"
+local cmake_option=()
+if [[ -n "$PPU_ARCHS" ]]; then
+    cmake_option+=("-DPPU_ARCHS=$PPU_ARCHS")
+fi
 
 if [[ $BUILD_TYPE == "dbg" ]]; then
-    cmake_option="${cmake_option} -DBUILD_DEBUG=ON"
+    cmake_option+=(-DBUILD_DEBUG=ON)
 fi
 
 if [[ $REBUILD ]]; then
@@ -36,16 +39,16 @@ if [[ $REBUILD ]]; then
 fi
 
 if [[ $VERBOSE ]]; then
-    cmake_option="${cmake_option} -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON"
+    cmake_option+=(-DCMAKE_VERBOSE_MAKEFILE:BOOL=ON)
 else
-    cmake_option="${cmake_option} -DCMAKE_VERBOSE_MAKEFILE:BOOL=OFF"
+    cmake_option+=(-DCMAKE_VERBOSE_MAKEFILE:BOOL=OFF)
 fi
 
 if [[ $USE_MPI ]]; then
-    cmake_option="${cmake_option} -DMULTINODE=1"
+    cmake_option+=(-DMULTINODE=1)
 fi
 
-cmake -S . -B build/ ${cmake_option}
+cmake -S . -B build/ "${cmake_option[@]}"
 
 cd build
 if [ $CPU_NUM -gt 0 ]; then
