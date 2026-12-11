@@ -18,16 +18,16 @@
 
 #ifdef MULTINODE
 #include <algorithm>
+#include <array>
 #include <mpi.h>
 #include <random>
 #include <set>
-#include <unistd.h>
 
 #include "kernels.cuh"
 #include "multinode_memcpy.h"
 
 MultinodeMemoryAllocation::MultinodeMemoryAllocation(size_t bufferSize, int MPI_rank): bufferSize(bufferSize), MPI_rank(MPI_rank) {
-    hggcSetDevice(localDevice);
+    HGGC_ASSERT(hggcSetDevice(localDevice));
 }
 
 static HGresult MPIstreamSyncHelper(HGstream stream) {
@@ -35,7 +35,7 @@ static HGresult MPIstreamSyncHelper(HGstream stream) {
     int flag;
     while (err == HGGC_ERROR_NOT_READY) {
         err = hgStreamQuery(stream);
-        MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE);
+        ASSERT(MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE) == MPI_SUCCESS);
     }
     return err;
 }
@@ -45,7 +45,22 @@ HGresult MultinodeMemoryAllocation::streamSynchronizeWrapper(HGstream stream) co
 }
 
 MultinodeMemoryAllocationUnicast::MultinodeMemoryAllocationUnicast(size_t bufferSize, int MPI_rank): MultinodeMemoryAllocation(bufferSize, MPI_rank) {
-    handleType = HG_MEM_HANDLE_TYPE_FABRIC;
+    FabricAllocation::Export ownerExport{};
+    if (MPI_rank == worldRank) allocation.createExport(bufferSize, ownerExport);
+    ASSERT(MPI_Bcast(&ownerExport, sizeof(ownerExport), MPI_BYTE, MPI_rank, MPI_COMM_WORLD) == MPI_SUCCESS);
+    ASSERT(ownerExport.bytes >= bufferSize);
+    allocation.mapExport(ownerExport);
+    buffer = allocation.getBuffer();
+    ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+}
+
+MultinodeMemoryAllocationUnicast::~MultinodeMemoryAllocationUnicast() {
+    ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+}
+
+void FabricAllocation::createExport(size_t bufferSize, Export &ownerExport) {
+    HGmemAllocationProp prop{};
+    const auto handleType = HG_MEM_HANDLE_TYPE_FABRIC;
     prop.type = HG_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = localDevice;
@@ -54,42 +69,39 @@ MultinodeMemoryAllocationUnicast::MultinodeMemoryAllocationUnicast(size_t buffer
     size_t granularity = 0;
     HG_ASSERT(hgMemGetAllocationGranularity(&granularity, &prop, HG_MEM_ALLOC_GRANULARITY_RECOMMENDED));
 
-    roundedUpAllocationSize = ROUND_UP(bufferSize, granularity);
+    allocationSize = ROUND_UP(bufferSize, granularity);
 
-    if (MPI_rank == worldRank) {
-        // Allocate the memory
-        HG_ASSERT(hgMemCreate(&handle, roundedUpAllocationSize, &prop, 0 /*flags*/));
+    // Allocate the memory
+    HG_ASSERT(hgMemCreate(&handle, allocationSize, &prop, 0 /*flags*/));
 
-        // Export the allocation to the importing process
-        HG_ASSERT(hgMemExportToShareableHandle(&fh, handle, handleType, 0 /*flags*/));
-    }
+    hasHandle = true;
+    ownerExport.bytes = allocationSize;
+    // Export the allocation to the importing process
+    HG_ASSERT(hgMemExportToShareableHandle(&ownerExport.fabric, handle, handleType, 0 /*flags*/));
+}
 
-    MPI_Bcast(&fh, sizeof(fh), MPI_BYTE, MPI_rank, MPI_COMM_WORLD);
-
-    if (MPI_rank != worldRank) {
-        HG_ASSERT(hgMemImportFromShareableHandle(&handle, (void *)&fh, handleType));
+void FabricAllocation::mapExport(const Export &ownerExport) {
+    allocationSize = ownerExport.bytes;
+    if (!hasHandle) {
+        HG_ASSERT(hgMemImportFromShareableHandle(&handle, (void *)&ownerExport.fabric, HG_MEM_HANDLE_TYPE_FABRIC));
+        hasHandle = true;
     }
 
     // Map the memory
-    HG_ASSERT(hgMemAddressReserve((HGdeviceptr *) &buffer, roundedUpAllocationSize, 0, 0 /*baseVA*/, 0 /*flags*/));
+    HG_ASSERT(hgMemAddressReserve(&address, allocationSize, 0, 0 /*baseVA*/, 0 /*flags*/));
 
-    HG_ASSERT(hgMemMap((HGdeviceptr) buffer, roundedUpAllocationSize, 0 /*offset*/, handle, 0 /*flags*/));
+    HG_ASSERT(hgMemMap(address, allocationSize, 0 /*offset*/, handle, 0 /*flags*/));
+    HGmemAccessDesc desc{};
     desc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
     desc.location.id = localDevice;
     desc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    HG_ASSERT(hgMemSetAccess((HGdeviceptr) buffer, roundedUpAllocationSize, &desc, 1 /*count*/));
-
-    // Make sure that everyone is done with mapping the fabric allocation
-    ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+    HG_ASSERT(hgMemSetAccess(address, allocationSize, &desc, 1 /*count*/));
 }
 
-MultinodeMemoryAllocationUnicast::~MultinodeMemoryAllocationUnicast() {
-    // Make sure that everyone is done using the memory
-    ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
-
-    HG_ASSERT(hgMemUnmap((HGdeviceptr) buffer, roundedUpAllocationSize));
-    HG_ASSERT(hgMemRelease(handle));
-    HG_ASSERT(hgMemAddressFree((HGdeviceptr) buffer, roundedUpAllocationSize));
+FabricAllocation::~FabricAllocation() {
+    if (address) HG_ASSERT(hgMemUnmap(address, allocationSize));
+    if (hasHandle) HG_ASSERT(hgMemRelease(handle));
+    if (address) HG_ASSERT(hgMemAddressFree(address, allocationSize));
 }
 
 MultinodeMemoryAllocationMulticast::MultinodeMemoryAllocationMulticast(size_t bufferSize, int MPI_rank): MultinodeMemoryAllocation(bufferSize, MPI_rank) {
@@ -377,15 +389,20 @@ std::vector<std::pair<int, int>> generateTestPairs(int worldSize, long long targ
     return finalPairs;
 }
 
-NodeHelperMulti::NodeHelperMulti() : blockingVarDeviceAllocation(sizeof(*blockingVarDevice), 0)  {
-    HG_ASSERT(hgMemHostAlloc((void **)&blockingVarHost, sizeof(*blockingVarHost), HG_MEMHOSTALLOC_PORTABLE));
-    blockingVarDevice = (volatile int*) blockingVarDeviceAllocation.getBuffer();
+NodeHelperMulti::NodeHelperMulti() : NodeHelperMulti(true) {}
+
+NodeHelperMulti::NodeHelperMulti(bool allocateSharedLatch) {
+    if (allocateSharedLatch) {
+        blockingVarDeviceAllocation.emplace(sizeof(int), 0);
+        HG_ASSERT(hgMemHostAlloc((void **)&blockingVarHost, sizeof(*blockingVarHost), HG_MEMHOSTALLOC_PORTABLE));
+    }
 }
 
 NodeHelperMulti::~NodeHelperMulti() {
-    HG_ASSERT(hgMemFreeHost((void*)blockingVarHost));
+    if (blockingVarHost) HG_ASSERT(hgMemFreeHost((void*)blockingVarHost));
 }
 
+// Keep global executor order for result collection. Only the executor receives local streams.
 MemcpyDispatchInfo NodeHelperMulti::dispatchMemcpy(const std::vector<const MemcpyBuffer*> &srcNodesUnfiltered, const std::vector<const MemcpyBuffer*> &dstNodesUnfiltered,
                                                    P2PType p2pType, ContextPreference ctxPreference) {
     std::vector<int> ranksUnfiltered(srcNodesUnfiltered.size(), -1);
@@ -464,7 +481,7 @@ std::vector<double> NodeHelperMulti::calculateVectorBandwidth(std::vector<double
             tmp = results[current_local_elem];
             current_local_elem++;
         }
-        MPI_Bcast(&tmp, 1, MPI_DOUBLE, originalRanks[i], MPI_COMM_WORLD);
+        ASSERT(MPI_Bcast(&tmp, 1, MPI_DOUBLE, originalRanks[i], MPI_COMM_WORLD) == MPI_SUCCESS);
         retval.push_back(tmp);
     }
     return retval;
@@ -480,7 +497,7 @@ HGresult NodeHelperMulti::streamSynchronizeWrapper(HGstream stream) const {
 
 void NodeHelperMulti::streamBlockerReset() {
     *blockingVarHost = 0;
-    HG_ASSERT(hgMemsetD32((HGdeviceptr) blockingVarDevice, 0, 1));
+    HG_ASSERT(hgMemsetD32((HGdeviceptr) blockingVarDeviceAllocation->getBuffer(), 0, 1));
 }
 
 void NodeHelperMulti::streamBlockerRelease() {
@@ -489,7 +506,21 @@ void NodeHelperMulti::streamBlockerRelease() {
 
 void NodeHelperMulti::streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream) {
     // MPI rank ranks[0] is released by blockingVar, writes to blockingVarDevice, releasing other ranks
+    auto *blockingVarDevice = static_cast<volatile int *>(blockingVarDeviceAllocation->getBuffer());
     HG_ASSERT(spinKernelMultistage((worldRank == rankOfFirstMemcpy) ? blockingVarHost : nullptr, blockingVarDevice, mainstream, die0stream, die1stream));
+}
+
+bool rankDevicesAreDistinct() {
+    HGdevice device;
+    HGuuid localUuid;
+    HG_ASSERT(hgDeviceGet(&device, localDevice));
+    HG_ASSERT(hgDeviceGetUuid(&localUuid, device));
+    using PpuUuid = std::array<char, sizeof(localUuid.bytes)>;
+    std::vector<PpuUuid> rankUuids(worldSize);
+    ASSERT(MPI_Allgather(localUuid.bytes, sizeof(PpuUuid), MPI_BYTE, rankUuids.data(), sizeof(PpuUuid),
+                         MPI_BYTE, MPI_COMM_WORLD) == MPI_SUCCESS);
+    const std::set<PpuUuid> distinctUuids(rankUuids.begin(), rankUuids.end());
+    return distinctUuids.size() == rankUuids.size();
 }
 
 #endif  // MULTINODE

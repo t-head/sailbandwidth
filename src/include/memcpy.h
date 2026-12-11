@@ -33,7 +33,7 @@ class MemcpyBuffer {
     MemcpyBuffer(size_t bufferSize);
     virtual ~MemcpyBuffer() {}
     virtual HGdeviceptr getGidBuffer() const { return 0; }
-    HGdeviceptr getBuffer() const;
+    virtual HGdeviceptr getBuffer() const;
     size_t getBufferSize() const;
 
     virtual int getBufferIdx() const = 0;
@@ -144,6 +144,10 @@ class MemcpyDispatchInfo {
     std::vector<const MemcpyBuffer*> srcBuffers;
     std::vector<const MemcpyBuffer*> dstBuffers;
     std::vector<int> originalRanks;
+#ifdef MULTINODE
+    std::vector<const MemcpyBuffer*> ownerSources, ownerDestinations;
+    bool readsFromPeer = false;
+#endif
     std::vector<size_t> adjustedCopySizes;
     std::vector<HGdeviceptr> verificationBuffers;
     std::vector<size_t> verificationSizes;
@@ -161,6 +165,26 @@ class MemcpyDispatchInfo {
     void elapsedTime(int buffIdx, double *bandwidth, unsigned long long loopCount);
 };
 
+enum class PairScheduleMode { None, Sequential, Concurrent };
+
+struct DeferredVerification {
+    std::string context;
+    std::string dumpTag;
+    std::vector<std::string> reports;
+    std::string verboseReport;
+};
+
+// Optional sample operations for verified rank pairs. The copy engine owns stream
+// timing and cleanup; the pair implementation coordinates its participating ranks.
+class PairSample {
+ public:
+    virtual std::string prepareOwnerBuffers(MemcpyDispatchInfo &info, unsigned int sample) = 0;
+    virtual void verifyOwnerBuffers(MemcpyDispatchInfo &info) = 0;
+    virtual std::string finishPhaseSample(MemcpyDispatchInfo &info, const std::vector<double> &bandwidths) = 0;
+    [[noreturn]] virtual void throwCoordinatedError(const std::string &message) = 0;
+    virtual ~PairSample() = default;
+};
+
 class NodeHelper {
  public:
     virtual MemcpyDispatchInfo dispatchMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, P2PType p2pType, ContextPreference ctxPreference) = 0;
@@ -176,6 +200,9 @@ class NodeHelper {
     virtual void streamBlockerReset() = 0;
     virtual void streamBlockerRelease() = 0;
     virtual void streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream) = 0;
+    virtual PairSample *pairSample() { return nullptr; }
+    virtual PairScheduleMode scheduleMode() const { return PairScheduleMode::None; }
+    virtual DeferredVerification *failureSink() { return nullptr; }
 
     virtual ~NodeHelper() = default;
 };

@@ -21,9 +21,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <limits.h>
 #include <ostream>
 #include <vector>
@@ -73,19 +75,40 @@ std::string hex8(unsigned int value) {
     return s.str();
 }
 
-// Whether the SAILBW_VERIFY=<srcId>,<dstId> fault-injection request targets this link.
+const char* skipWhitespace(const char* text) {
+    while (std::isspace(static_cast<unsigned char>(*text))) ++text;
+    return text;
+}
+
+// Whether the SAILBW_VERIFY=<srcId>,<dstId>[;<srcId>,<dstId>...] fault-injection request targets this link.
 bool faultMatchesLink(int linkSrcId, int linkDstId) {
     const char* spec = getenv("SAILBW_VERIFY");
     if (spec == nullptr) {
         return false;
     }
-    char* endp = nullptr;
-    long injSrc = strtol(spec, &endp, 10);
-    if (endp == nullptr || *endp != ',') {
-        return false;
+    const char* entry = skipWhitespace(spec);
+    bool matches = false;
+    while (*entry != '\0') {
+        char* endp = nullptr;
+        long injSrc = strtol(entry, &endp, 10);
+        const char* comma = skipWhitespace(endp);
+        if (endp == entry || *comma != ',') {
+            return false;
+        }
+        const char* dstText = comma + 1;
+        long injDst = strtol(dstText, &endp, 10);
+        if (endp == dstText) {
+            return false;
+        }
+        matches |= injSrc == linkSrcId && injDst == linkDstId;
+        entry = skipWhitespace(endp);
+        if (*entry == '\0') break;
+        if (*entry != ';') {
+            return false;
+        }
+        entry = skipWhitespace(entry + 1);
     }
-    long injDst = strtol(endp + 1, nullptr, 10);
-    return injSrc == linkSrcId && injDst == linkDstId;
+    return matches;
 }
 
 #ifdef MULTINODE
@@ -179,10 +202,13 @@ void readEndpointChunk(const MemcpyBuffer* buf, HGdeviceptr base, unsigned long 
 
 // Identity of the failing transfer (console report and dump header).
 void writeIdentity(std::ostream& os, const char* prefix, const MemcpyBuffer* srcBuf,
-                   const MemcpyBuffer* dstBuf) {
+                   const MemcpyBuffer* dstBuf, const std::string& context = std::string()) {
     field(os, prefix, "testcase") << currentTestcaseName << "\n";
     field(os, prefix, "transport") << srcBuf->getBufferString() << " -> "
                                    << dstBuf->getBufferString() << "\n";
+    if (!context.empty()) {
+        field(os, prefix, "phase") << context << "\n";
+    }
     field(os, prefix, "src") << "host=" << endpointHost(srcBuf) << "  rank=" << verifyLinkId(srcBuf)
                              << "  BDF=" << endpointBdf(srcBuf) << "\n";
     field(os, prefix, "dst") << "host=" << endpointHost(dstBuf) << "  rank=" << verifyLinkId(dstBuf)
@@ -240,14 +266,14 @@ VerifyScan scanVerifiedBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* ve
                               HGdeviceptr buffer,
                               const unsigned int* hostPattern, const unsigned int* hostInitPattern,
                               unsigned long long numElements, unsigned int numPatternElements,
-                              unsigned long long listLimit, bool compareSource) {
+                              unsigned long long listLimit, bool compareSource,
+                              const std::function<void(const VerifyMismatch&)> &writeMismatch = {}) {
     VerifyScan scan;
     scan.haveInitPattern = hostInitPattern != nullptr;
     // The source is dropped from the comparison when it has no local mapping, when another rank owns
     // it, or when it is the verified buffer itself (the bidirectional split-warp copy rewrote it).
-    HGdeviceptr srcBuffer = srcBuf->getBuffer();
-    scan.srcReadable = compareSource && srcBuffer != static_cast<HGdeviceptr>(0) && srcBuffer != buffer &&
-                       ownedLocally(srcBuf);
+    HGdeviceptr srcBuffer = compareSource && ownedLocally(srcBuf) ? srcBuf->getBuffer() : 0;
+    scan.srcReadable = srcBuffer != static_cast<HGdeviceptr>(0) && srcBuffer != buffer;
     // Source vs transfer can only be told apart when this process can independently read the source
     // and verified destination. A remote, unmapped, or self-verified source reports only received
     // vs expected.
@@ -296,6 +322,7 @@ VerifyScan scanVerifiedBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* ve
             if (scan.listed.size() < listLimit) {
                 scan.listed.push_back(m);
             }
+            if (writeMismatch) writeMismatch(m);
         }
     }
     return scan;
@@ -317,8 +344,9 @@ unsigned long long parseDumpSize() {
 
 // Resolve SAILBW_DUMP_PATH (possibly empty or relative) to an absolute directory; each rank writes
 // to its own node's filesystem.
-std::string resolveDumpDir(const char* spec) {
-    std::string dir = spec[0] != '\0' ? std::string(spec) : std::string(".");
+std::string resolveDumpDir() {
+    const char* spec = getenv("SAILBW_DUMP_PATH");
+    std::string dir = spec != nullptr && spec[0] != '\0' ? std::string(spec) : std::string(".");
     char cwd[PATH_MAX];
     if (dir[0] == '/' || getcwd(cwd, sizeof(cwd)) == nullptr) {
         return dir;
@@ -326,8 +354,10 @@ std::string resolveDumpDir(const char* spec) {
     return dir == "." ? std::string(cwd) : std::string(cwd) + "/" + dir;
 }
 
-// Timestamped, per-rank dump file name.
-std::string makeDumpPath(const std::string& dir, int ppuId, unsigned long long firstOffset) {
+// Both dump formats begin with the same transfer identity.
+std::string openDumpFile(std::ofstream& file, const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                         int ppuId, unsigned long long firstOffset, const std::string& context = {},
+                         const std::string& dumpTag = {}) {
     char timestamp[32] = {0};
     std::time_t now = std::time(nullptr);
     std::tm local = {};
@@ -335,12 +365,24 @@ std::string makeDumpPath(const std::string& dir, int ppuId, unsigned long long f
         std::strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &local);
     }
     std::stringstream name;
-    name << dir << "/sailbw_dump_ppu" << ppuId;
+    name << resolveDumpDir() << "/sailbw_dump_ppu" << ppuId;
 #ifdef MULTINODE
     name << "_rank" << worldRank;
 #endif
-    name << "_off" << firstOffset << "_" << timestamp << ".txt";
-    return name.str();
+    if (dumpTag.empty()) name << "_off" << firstOffset;
+    name << "_" << timestamp << dumpTag << ".txt";
+    const std::string path = name.str();
+    file.open(path);
+    if (file.is_open()) {
+        file << "# sailbandwidth data-verification mismatch dump\n";
+        writeIdentity(file, "# ", srcBuf, dstBuf, context);
+    }
+    return path;
+}
+
+bool finishDump(std::ofstream& file) {
+    file.close();
+    return file.good();
 }
 
 void writeDumpLegend(std::ostream& f, bool attributable) {
@@ -372,13 +414,11 @@ void writeDumpLegend(std::ostream& f, bool attributable) {
 }
 
 // Write the mismatch dump; returns the file path, or an empty string on failure.
-std::string writeDumpFile(const char* dumpSpec, const MemcpyBuffer* srcBuf,
-                          const MemcpyBuffer* dstBuf, const MemcpyBuffer* verifiedBuf,
-                          HGdeviceptr buffer, const VerifyScan& scan,
+std::string writeDumpFile(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                          const MemcpyBuffer* verifiedBuf, HGdeviceptr buffer, const VerifyScan& scan,
                           unsigned long long numElements, const char* patternName) {
-    std::string path = makeDumpPath(resolveDumpDir(dumpSpec), verifyLinkId(verifiedBuf),
-                                    scan.firstOffset);
-    std::ofstream f(path);
+    std::ofstream f;
+    const std::string path = openDumpFile(f, srcBuf, dstBuf, verifyLinkId(verifiedBuf), scan.firstOffset);
     if (!f.is_open()) {
         std::stringstream w;
         w << "data-verification dump: cannot create file '" << path << "'";
@@ -386,8 +426,6 @@ std::string writeDumpFile(const char* dumpSpec, const MemcpyBuffer* srcBuf,
         return "";
     }
 
-    f << "# sailbandwidth data-verification mismatch dump\n";
-    writeIdentity(f, "# ", srcBuf, dstBuf);
     field(f, "# ", "buffer") << (void*)buffer << "\n";
     if (patternName != nullptr) {
         field(f, "# ", "pattern") << patternName << "\n";
@@ -424,8 +462,7 @@ std::string writeDumpFile(const char* dumpSpec, const MemcpyBuffer* srcBuf,
         }
     }
 
-    f.flush();
-    if (!f.good()) {
+    if (!finishDump(f)) {
         std::stringstream w;
         w << "data-verification dump: failed to write file '" << path << "'";
         RecordWarning(w);
@@ -434,48 +471,76 @@ std::string writeDumpFile(const char* dumpSpec, const MemcpyBuffer* srcBuf,
     return path;
 }
 
+void writeMismatchRow(std::ostream& os, const VerifyMismatch& m) {
+    os << m.offset << " " << hex8(m.expected) << " " << hex8(m.actual) << " "
+       << hex8(m.expected ^ m.actual) << '\n';
+}
+
+enum class ReportStage { Data, Preparation, PostCopy };
+
+const char* const kPhaseTransientNote = "device check failed; host re-read found no mismatch (may be transient)";
+
+void writeOwner(std::ostream& os, const char* prefix, const MemcpyBuffer* srcBuf, const MemcpyBuffer* verifiedBuf) {
+    field(os, prefix, "verified buffer") << (srcBuf == verifiedBuf ? "source" : "destination")
+                                         << ", owner rank " << verifyLinkId(verifiedBuf) << '\n';
+}
+
+void writeFailureSummary(std::ostream& r, const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                         const MemcpyBuffer* verifiedBuf, HGdeviceptr buffer, const VerifyScan& scan,
+                         unsigned long long numElements, ReportStage stage, const std::string& context,
+                         const char* patternName) {
+    const bool phased = stage != ReportStage::Data;
+    switch (stage) {
+        case ReportStage::Data: r << "Data verification FAILED\n"; break;
+        case ReportStage::Preparation: r << "Preparation verification FAILED (copy not started)\n"; break;
+        case ReportStage::PostCopy: r << "Post-copy verification FAILED (preparation passed)\n"; break;
+    }
+    writeIdentity(r, "  ", srcBuf, dstBuf, context);
+    if (phased) {
+        writeOwner(r, "  ", srcBuf, verifiedBuf);
+    } else if (srcBuf != dstBuf && verifiedBuf == srcBuf) {
+        field(r, "  ", "verified buffer") << "source\n";
+    }
+    if (patternName != nullptr) {
+        field(r, "  ", "pattern") << patternName << "\n";
+    }
+    if (scan.total == 0) {
+        field(r, "  ", "note") << (phased ? kPhaseTransientNote :
+            "the check found a mismatch but reading the buffer back showed none (may be transient)") << '\n';
+    } else {
+        if (!phased) {
+            HGdeviceptr firstAddr = (HGdeviceptr)((char*)buffer + scan.firstOffset * sizeof(unsigned int));
+            field(r, "  ", "first bad address") << (void*)firstAddr << "\n";
+        }
+        field(r, "  ", "first bad offset") << scan.firstOffset << " (word) / "
+                                           << scan.firstOffset * sizeof(unsigned int) << " (byte)\n";
+        if (patternName != nullptr) {
+            field(r, "  ", "first expected") << hex8(scan.listed.front().expected) << "\n";
+            field(r, "  ", "first actual") << hex8(scan.listed.front().actual) << "\n";
+        }
+        writeStats(r, "  ", scan, numElements);
+    }
+    const bool injectionPossible = phased ? stage == ReportStage::PostCopy && verifiedBuf == dstBuf
+                                          : scan.total != 0 && (verifiedBuf == dstBuf || srcBuf->getMPIRank() < 0);
+    if (injectionPossible && faultMatchesLink(verifyLinkId(srcBuf), verifyLinkId(dstBuf))) {
+        field(r, "  ", "note") << "values corrupted by SAILBW_VERIFY (simulated fault)\n";
+    }
+}
+
 void reportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
                    const MemcpyBuffer* verifiedBuf, HGdeviceptr buffer,
                    const unsigned int* hostPattern, const unsigned int* hostInitPattern,
                    unsigned long long numElements, unsigned int numPatternElements,
                    const char* patternName, bool compareSource) {
-    // Written on every failure, since that is when the detail is wanted; SAILBW_DUMP_PATH only
-    // selects a directory other than the current one.
-    const char* dumpSpec = getenv("SAILBW_DUMP_PATH");
-    if (dumpSpec == nullptr) {
-        dumpSpec = ".";
-    }
-    const unsigned long long listLimit = parseDumpSize();
-    VerifyScan scan = scanVerifiedBuffer(srcBuf, verifiedBuf, buffer, hostPattern, hostInitPattern,
-                                         numElements, numPatternElements, listLimit, compareSource);
-
+    const VerifyScan scan = scanVerifiedBuffer(srcBuf, verifiedBuf, buffer, hostPattern, hostInitPattern,
+                                               numElements, numPatternElements, parseDumpSize(), compareSource);
     std::stringstream r;
-    r << "Data verification FAILED\n";
-    writeIdentity(r, "  ", srcBuf, dstBuf);
-    if (patternName != nullptr) {
-        field(r, "  ", "pattern") << patternName << "\n";
-    }
+    writeFailureSummary(r, srcBuf, dstBuf, verifiedBuf, buffer, scan, numElements, ReportStage::Data, {}, patternName);
     if (scan.total == 0) {
-        field(r, "  ", "note") << "the check found a mismatch but reading the buffer back showed none"
-                                  " (may be transient)\n";
         RecordError(r);
         return;
     }
-
-    HGdeviceptr firstAddr = (HGdeviceptr)((char*)buffer + scan.firstOffset * sizeof(unsigned int));
-    field(r, "  ", "first bad address") << (void*)firstAddr << "\n";
-    field(r, "  ", "first bad offset") << scan.firstOffset << " (word) / "
-                                       << scan.firstOffset * sizeof(unsigned int) << " (byte)\n";
-    if (patternName != nullptr) {
-        field(r, "  ", "first expected") << hex8(scan.listed.front().expected) << "\n";
-        field(r, "  ", "first actual") << hex8(scan.listed.front().actual) << "\n";
-    }
-    writeStats(r, "  ", scan, numElements);
-    if (faultMatchesLink(verifyLinkId(srcBuf), verifyLinkId(dstBuf))) {
-        field(r, "  ", "note") << "values corrupted by SAILBW_VERIFY (simulated fault)\n";
-    }
-
-    std::string path = writeDumpFile(dumpSpec, srcBuf, dstBuf, verifiedBuf, buffer, scan,
+    std::string path = writeDumpFile(srcBuf, dstBuf, verifiedBuf, buffer, scan,
                                      numElements, patternName);
     if (!path.empty()) {
 #ifdef MULTINODE
@@ -489,6 +554,14 @@ void reportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 }
 
 }  // namespace
+
+unsigned int verifySourceSeed(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                              const std::shared_ptr<NodeHelper>& nodeHelper) {
+    if (nodeHelper->scheduleMode() == PairScheduleMode::None) return VERIFY_SRC_SEED;
+    const uint64_t index = static_cast<uint64_t>(verifyLinkId(srcBuf)) * worldSize + verifyLinkId(dstBuf);
+    const uint32_t seed = static_cast<uint32_t>(index % (UINT32_MAX - 1ULL)) + 1;
+    return seed >= VERIFY_DST_SEED ? seed + 1 : seed;
+}
 
 int verifyLinkId(const MemcpyBuffer* buf) {
     int rank = buf->getMPIRank();
@@ -521,4 +594,48 @@ void verifyReportPatternFailure(const MemcpyBuffer* owner, HGdeviceptr buffer,
     // Generated verification values have no independent source payload to compare.
     reportFailure(owner, owner, owner, buffer, hostPattern, nullptr,
                   numElements, numPatternElements, patternName, false);
+}
+
+std::string verifyFailureReport(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                                const MemcpyBuffer* verifiedBuf, const unsigned int* hostPattern,
+                                const unsigned int* hostInitPattern, unsigned long long numElements,
+                                unsigned int numPatternElements, const std::string& context,
+                                const std::string& dumpTag, bool preparation) {
+    HGdeviceptr buffer = verifiedBuf->getBuffer();
+    const unsigned long long listLimit = parseDumpSize();
+    std::ofstream file;
+    const std::string path = openDumpFile(file, srcBuf, dstBuf, verifyLinkId(verifiedBuf), 0, context, dumpTag);
+    field(file, "# ", "verification stage") << (preparation ? "preparation" : "post-copy") << '\n';
+    writeOwner(file, "# ", srcBuf, verifiedBuf);
+    unsigned long long written = 0;
+    const auto scan = scanVerifiedBuffer(srcBuf, verifiedBuf, buffer, hostPattern, hostInitPattern,
+                                         numElements, numPatternElements, std::min(listLimit, kDefaultDumpSize), !preparation,
+        [&](const VerifyMismatch &m) {
+            if (written < listLimit) {
+                if (written == 0) file << "# offset(word) expected actual xor\n";
+                writeMismatchRow(file, m);
+                written++;
+            }
+        });
+    if (scan.total == 0) {
+        field(file, "# ", "note") << kPhaseTransientNote << '\n';
+    } else {
+        writeStats(file, "# ", scan, numElements);
+        field(file, "# ", "shown above") << written << " of " << scan.total << " bad values\n";
+    }
+    const bool dumpOk = finishDump(file);
+    std::ostringstream report;
+    writeFailureSummary(report, srcBuf, dstBuf, verifiedBuf, buffer, scan, numElements,
+                        preparation ? ReportStage::Preparation : ReportStage::PostCopy, context, nullptr);
+    field(report, "  ", "dumped file") << env->getHostname() << ":" << path
+                                       << (dumpOk ? "\n" : scan.total == 0 ? " (FAILED to create or write)\n"
+                                                                           : " (FAILED to create or write; mismatch details follow)\n");
+    if (scan.total != 0) {
+        report << "  offset(word) expected actual xor\n";
+        for (const auto &m : scan.listed) {
+            writeMismatchRow(report << "  ", m);
+        }
+        field(report, "  ", "shown in log") << scan.listed.size() << " of " << scan.total << " bad values\n";
+    }
+    return report.str();
 }

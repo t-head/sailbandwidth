@@ -870,6 +870,38 @@ HGresult spinKernel(volatile int *latch, HGstream mainstream, HGstream die0strea
     return HGGC_SUCCESS;
 }
 
+__global__ void spinKernelDeviceReportTimeout(volatile int *latch, volatile int *timedOut, const unsigned long long timeoutClocks) {
+    unsigned long long endTime = clock64() + timeoutClocks;
+    while (!*latch) {
+        if (timeoutClocks != ~0ULL && clock64() > endTime) {
+            *timedOut = 1;
+            __threadfence_system();
+            break;
+        }
+    }
+}
+
+HGresult spinKernelReportTimeout(volatile int *latch, volatile int *timedOut, HGstream mainstream, HGstream die0stream, HGstream die1stream, unsigned long long timeoutMs) {
+    int clocksPerMs = 0;
+    HGcontext ctx;
+    HGdevice dev;
+
+    HGstream firstStream = mainstream != nullptr ? mainstream : die0stream;
+    HG_ASSERT(hgStreamGetCtx(firstStream, &ctx));
+    HG_ASSERT(hgCtxGetDevice(&dev));
+    HG_ASSERT(hgDeviceGetAttribute(&clocksPerMs, HG_DEVICE_ATTRIBUTE_CLOCK_RATE, dev));
+    setCUMask(dev, reinterpret_cast<const void *>(spinKernelDeviceReportTimeout));
+
+    const unsigned long long timeoutClocks = clocksPerMs * timeoutMs;
+    spinKernelDeviceReportTimeout<<<1, 1, 0, firstStream>>>(latch, timedOut, timeoutClocks);
+    HGGC_ASSERT(hggcGetLastError());
+    if (mainstream == nullptr && die1stream != nullptr) {
+        spinKernelDeviceReportTimeout<<<1, 1, 0, die1stream>>>(latch, timedOut + 1, timeoutClocks);
+        HGGC_ASSERT(hggcGetLastError());
+    }
+    return HGGC_SUCCESS;
+}
+
 __global__ void spinKernelDeviceMultistage(volatile int *latch1, volatile int *latch2, const unsigned long long timeoutClocks) {
     if (latch1) {
         unsigned long long endTime = clock64() + timeoutClocks;
@@ -925,7 +957,7 @@ HGresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, HGstre
 }
 
 __global__ void memsetKernelDevice(HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements) {
-    unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
 
@@ -957,7 +989,7 @@ __global__ void memclearKernelByWarpParityDevice(HGdeviceptr buffer, bool clearO
 }
 
 __global__ void memcmpKernelDevice(HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, HGdeviceptr errorFlag) {
-    unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned int* buf = reinterpret_cast<unsigned int*>(buffer);
     unsigned int* pat = reinterpret_cast<unsigned int*>(pattern);
 
@@ -1228,6 +1260,11 @@ HGresult verifyWriteOnlyKernel(HGstream stream, HGdeviceptr dstBuffer, size_t nu
 
     HGGC_ASSERT(hggcGetLastError());
     return HGGC_SUCCESS;
+}
+
+void preloadSpinKernelReportTimeout() {
+    hggcFuncAttributes unused;
+    HGGC_ASSERT(hggcFuncGetAttributes(&unused, &spinKernelDeviceReportTimeout));
 }
 
 void preloadKernels(int deviceCount) {

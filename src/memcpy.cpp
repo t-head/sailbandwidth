@@ -21,10 +21,6 @@
 #include "verify_utils.h"
 #include "kernels.cuh"
 // #include "vector_types.h"
-#ifdef MULTINODE
-#include <mpi.h>
-#include "multinode_memcpy.h"
-#endif
 #define WARMUP_COUNT 4
 #include <cassert>
 #include <sys/mman.h>
@@ -80,11 +76,20 @@ void memclearByWarpParity(HGdeviceptr buffer, unsigned long long size, bool clea
     HG_ASSERT(nodeHelper->streamSynchronizeWrapper(HG_STREAM_PER_THREAD));
 }
 
+void initializeMemcpyBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, bool source,
+                            size_t size, const std::shared_ptr<NodeHelper>& nodeHelper) {
+    const MemcpyBuffer* buffer = source ? srcBuf : dstBuf;
+    HG_ASSERT(hgCtxSetCurrent(buffer->getPrimaryCtx()));
+    const unsigned int seed = source ? verifySourceSeed(srcBuf, dstBuf, nodeHelper) : VERIFY_DST_SEED;
+    memsetPatternHelper(buffer->getBuffer(), size, seed, nodeHelper);
+}
+
 void MemcpyInitiatorCE::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i],
+                        verifySourceSeed(info.srcBuffers[i], info.dstBuffers[i], info.nodeHelper), info.nodeHelper);
     }
 }
 
@@ -92,7 +97,8 @@ void MemcpyInitiatorSM::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i],
+                        verifySourceSeed(info.srcBuffers[i], info.dstBuffers[i], info.nodeHelper), info.nodeHelper);
     }
 }
 
@@ -100,7 +106,8 @@ void MemcpyInitiatorMulticastWrite::memsetPattern(MemcpyDispatchInfo &info) cons
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i],
+                        verifySourceSeed(info.srcBuffers[i], info.dstBuffers[i], info.nodeHelper), info.nodeHelper);
     }
 }
 
@@ -108,7 +115,8 @@ void MemcpyInitiatorSMSplitWarp::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i],
+                        verifySourceSeed(info.srcBuffers[i], info.dstBuffers[i], info.nodeHelper), info.nodeHelper);
         memclearByWarpParity(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], true /* clearOddWarpIndexed */, info.nodeHelper);
         memclearByWarpParity(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], false /* clearOddWarpIndexed */, info.nodeHelper);
     }
@@ -141,9 +149,10 @@ enum VerifyTarget {
     VERIFY_SRC
 };
 
-// Verify that the buffer selected by 'target' matches the transferred pattern (VERIFY_SRC_SEED).
-// initSeed is that buffer's pre-fill pattern, used only for the failure report.
-void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, VerifyTarget target, unsigned long long size, unsigned int initSeed, CompareKernelFunc compareKernel, std::shared_ptr<NodeHelper> nodeHelper) {
+// Preparation checks the endpoint's prefill. Post-copy checks expect the source pattern
+// at either end. Only the post-copy check may inject a simulated transfer fault.
+void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, VerifyTarget target, unsigned long long size, unsigned int initSeed, CompareKernelFunc compareKernel, std::shared_ptr<NodeHelper> nodeHelper,
+                         DeferredVerification* preparation = nullptr) {
     const MemcpyBuffer* verifiedBuf = (target == VERIFY_SRC) ? srcBuf : dstBuf;
     HGdeviceptr buffer = verifiedBuf->getBuffer();
     unsigned int* h_pattern;
@@ -155,7 +164,8 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 
     // Allocate 2MB of pattern
     HG_ASSERT(hgMemHostAlloc((void**)&h_pattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
-    xorshift2MBPattern(h_pattern, VERIFY_SRC_SEED);
+    const unsigned int expectedSeed = preparation ? initSeed : verifySourceSeed(srcBuf, dstBuf, nodeHelper);
+    xorshift2MBPattern(h_pattern, expectedSeed);
     HG_ASSERT(hgMemAlloc(&d_pattern, sizeof(char) * _2MiB));
     HG_ASSERT(hgMemcpyAsync(d_pattern, (HGdeviceptr)h_pattern, sizeof(char) * _2MiB, HG_STREAM_PER_THREAD));
 
@@ -164,7 +174,9 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
     HG_ASSERT(hgMemcpyAsync(d_errorFlag, (HGdeviceptr)&h_errorFlag, sizeof(int), HG_STREAM_PER_THREAD));
 
     // Optional SAILBW_VERIFY fault injection.
-    verifyInjectFaultIfRequested(buffer, size, verifyLinkId(srcBuf), verifyLinkId(dstBuf), nodeHelper);
+    if (!preparation && (target == VERIFY_DST || nodeHelper->scheduleMode() == PairScheduleMode::None)) {
+        verifyInjectFaultIfRequested(buffer, size, verifyLinkId(srcBuf), verifyLinkId(dstBuf), nodeHelper);
+    }
 
     // launch kernel to compare
     HG_ASSERT(compareKernel(HG_STREAM_PER_THREAD, buffer, d_pattern, num_elements, num_pattern_elements, d_errorFlag));
@@ -175,21 +187,61 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
     HG_ASSERT(hgMemFree(d_errorFlag));
     HG_ASSERT(hgMemFree(d_pattern));
 
+    DeferredVerification* deferred = preparation ? preparation : nodeHelper->failureSink();
+    if (deferred != nullptr && gSettings.verbose && nodeHelper->scheduleMode() == PairScheduleMode::Concurrent) {
+        std::ostringstream line;
+        line << (preparation ? "Preparation verification " : "Post-copy verification ") << deferred->context << ": " << srcBuf->getBufferString() << " -> "
+             << dstBuf->getBufferString() << ", " << (target == VERIFY_SRC ? "source" : "destination")
+             << " owner rank " << worldRank << ", bytes=" << size << ": "
+             << (h_errorFlag == 0 ? "PASS" : "FAIL") << '\n';
+        deferred->verboseReport += line.str();
+    }
     if (h_errorFlag != 0) {
         // Regenerate the verified buffer's pre-fill pattern for the report; split-warp buffers were
         // half-cleared by warp parity, so no per-word init pattern exists for them.
         unsigned int* h_initPattern = nullptr;
-        if (initSeed != VERIFY_SRC_SEED) {
+        if (initSeed != expectedSeed) {
             HG_ASSERT(hgMemHostAlloc((void**)&h_initPattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
             xorshift2MBPattern(h_initPattern, initSeed);
         }
-        verifyReportFailure(srcBuf, dstBuf, verifiedBuf, h_pattern, h_initPattern, num_elements, num_pattern_elements);
+        if (deferred != nullptr) {
+            deferred->reports.push_back(verifyFailureReport(srcBuf, dstBuf, verifiedBuf, h_pattern, h_initPattern,
+                                                            num_elements, num_pattern_elements, deferred->context,
+                                                            deferred->dumpTag + "_src" + std::to_string(verifyLinkId(srcBuf)) +
+                                                            "_dst" + std::to_string(verifyLinkId(dstBuf)) +
+                                                            (target == VERIFY_SRC ? "_source" : "_destination"), preparation != nullptr));
+        } else if (nodeHelper->scheduleMode() == PairScheduleMode::Sequential) {
+            std::stringstream message;
+            message << verifyFailureReport(srcBuf, dstBuf, verifiedBuf, h_pattern, h_initPattern,
+                                           num_elements, num_pattern_elements, "sequential",
+                                           "_post_copy_src" + std::to_string(verifyLinkId(srcBuf)) +
+                                           "_dst" + std::to_string(verifyLinkId(dstBuf)) +
+                                           (target == VERIFY_SRC ? "_source" : "_destination"), false);
+            RecordError(message);
+        } else {
+            verifyReportFailure(srcBuf, dstBuf, verifiedBuf, h_pattern, h_initPattern, num_elements, num_pattern_elements);
+        }
         if (h_initPattern != nullptr) {
             HG_ASSERT(hgMemFreeHost((void*)h_initPattern));
         }
     }
     HG_ASSERT(hgMemFreeHost((void*)h_pattern));
-    ASSERT(h_errorFlag == 0);
+    if (deferred == nullptr && h_errorFlag != 0) {
+        if (nodeHelper->scheduleMode() == PairScheduleMode::Sequential) {
+            // The detailed report already wrote the selected output format.
+            MPI_ABORT;
+            std::exit(1);
+        }
+        ASSERT(h_errorFlag == 0);
+    }
+}
+
+void verifyMemcpyBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, bool source,
+                        size_t size, const std::shared_ptr<NodeHelper>& nodeHelper, DeferredVerification* preparation) {
+    const MemcpyBuffer* buffer = source ? srcBuf : dstBuf;
+    HG_ASSERT(hgCtxSetCurrent(buffer->getPrimaryCtx()));
+    const unsigned int initSeed = source ? verifySourceSeed(srcBuf, dstBuf, nodeHelper) : VERIFY_DST_SEED;
+    memcmpPatternHelper(srcBuf, dstBuf, source ? VERIFY_SRC : VERIFY_DST, size, initSeed, memcmpKernel, nodeHelper, preparation);
 }
 
 void MemcpyInitiatorCE::memcmpPattern(MemcpyDispatchInfo &info) const {
@@ -462,6 +514,9 @@ void MemcpyDispatchInfo::initInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
         die1StopFlags.resize(buffSize);
 
         bool isRead = (contexts[0] == dstBuffers[0]->getPrimaryCtx());
+#ifdef MULTINODE
+        if (!ownerSources.empty()) isRead = readsFromPeer;
+#endif
 
         for (int i = 0; i < buffSize; i++) {
             HG_ASSERT(hgCtxSetCurrent(contexts[i]));
@@ -542,13 +597,14 @@ void MemcpyDispatchInfo::freeInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
 }
 
 void MemcpyDispatchInfo::sync(int buffIdx) {
+    const bool concurrent = nodeHelper && nodeHelper->scheduleMode() == PairScheduleMode::Concurrent;
     if (p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead) {
-        HG_ASSERT(hgStreamSynchronize(die0streams[buffIdx]));
+        HG_ASSERT(concurrent ? nodeHelper->streamSynchronizeWrapper(die0streams[buffIdx]) : hgStreamSynchronize(die0streams[buffIdx]));
         if (!isSingleDie) {
-            HG_ASSERT(hgStreamSynchronize(die1streams[buffIdx]));
+            HG_ASSERT(concurrent ? nodeHelper->streamSynchronizeWrapper(die1streams[buffIdx]) : hgStreamSynchronize(die1streams[buffIdx]));
         }
     } else {
-        HG_ASSERT(hgStreamSynchronize(mainstreams[buffIdx]));
+        HG_ASSERT(concurrent ? nodeHelper->streamSynchronizeWrapper(mainstreams[buffIdx]) : hgStreamSynchronize(mainstreams[buffIdx]));
     }
 }
 
@@ -597,19 +653,40 @@ void MemcpyDispatchInfo::waitStop(int buffIdx, int waitIdx) {
 }
 
 void MemcpyDispatchInfo::elapsedTime(int buffIdx, double *bandwidth, unsigned long long loopCount) {
-    float mainTimeMs = 0.0f;
-    if (p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead) {
-        float die0TimeMs = 0.0f, die1TimeMs = 0.0f;
-        HG_ASSERT(hgEventElapsedTime(&die0TimeMs, die0StartFlags[buffIdx], die0StopFlags[buffIdx]));
-        if (!isSingleDie) {
-            HG_ASSERT(hgEventElapsedTime(&die1TimeMs, die1StartFlags[buffIdx], die1StopFlags[buffIdx]));
-        }
-        mainTimeMs = die0TimeMs > die1TimeMs ? die0TimeMs : die1TimeMs;
-    } else {
-        HG_ASSERT(hgEventElapsedTime(&mainTimeMs, mainStartFlags[buffIdx], mainStopFlags[buffIdx]));
+    const bool useDieEvents = p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead;
+    const bool measureDie1 = useDieEvents && !isSingleDie;
+    const auto &startFlags = useDieEvents ? die0StartFlags : mainStartFlags;
+    const auto &stopFlags = useDieEvents ? die0StopFlags : mainStopFlags;
+    float firstTimeMs = 0.0f, die1TimeMs = 0.0f;
+    HG_ASSERT(hgEventElapsedTime(&firstTimeMs, startFlags[buffIdx], stopFlags[buffIdx]));
+    if (measureDie1) {
+        HG_ASSERT(hgEventElapsedTime(&die1TimeMs, die1StartFlags[buffIdx], die1StopFlags[buffIdx]));
     }
-    ASSERT(mainTimeMs > 0.0f);
-    *bandwidth = (adjustedCopySizes[buffIdx] * loopCount * 1000ull) / mainTimeMs;
+
+    float elapsedMs = firstTimeMs;
+    if (useDieEvents) {
+        elapsedMs = firstTimeMs > die1TimeMs ? firstTimeMs : die1TimeMs;
+    }
+    if (nodeHelper && nodeHelper->scheduleMode() == PairScheduleMode::Concurrent) {
+        auto *deferred = nodeHelper->failureSink();
+        ASSERT(deferred != nullptr);
+        if (!std::isfinite(firstTimeMs) || firstTimeMs <= 0.0f ||
+            (measureDie1 && (!std::isfinite(die1TimeMs) || die1TimeMs <= 0.0f))) {
+            std::ostringstream report;
+            report << "Timing FAILED: phase=" << deferred->context << ", " << srcBuffers[buffIdx]->getBufferString()
+                   << " -> " << dstBuffers[buffIdx]->getBufferString() << ", executor=" << worldRank
+                   << (useDieEvents ? ", die0_ms=" : ", main_ms=") << firstTimeMs;
+            if (measureDie1) report << ", die1_ms=" << die1TimeMs;
+            report << '\n';
+            deferred->reports.push_back(report.str());
+            *bandwidth = 0;
+            return;
+        }
+        *bandwidth = (static_cast<double>(adjustedCopySizes[buffIdx]) * loopCount * 1000.0) / elapsedMs;
+        return;
+    }
+    ASSERT(elapsedMs > 0.0f);
+    *bandwidth = (adjustedCopySizes[buffIdx] * loopCount * 1000ull) / elapsedMs;
 }
 
 NodeHelperSingle::NodeHelperSingle() {
@@ -716,12 +793,21 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
     HG_ASSERT(hgEventCreate(&totalStart, HG_EVENT_DEFAULT));
     HG_ASSERT(hgEventCreate(&totalEnd, HG_EVENT_DEFAULT));
 
+    auto *pair = nodeHelper->pairSample();
+    const bool collectPhaseResults = pair != nullptr && nodeHelper->scheduleMode() == PairScheduleMode::Concurrent;
+    std::string sampleError;
     // This loop is for sampling the testcase (which itself has a loop count)
     for (unsigned int n = 0; n < gSettings.averageLoopCount; n++) {
         nodeHelper->streamBlockerReset();
-        nodeHelper->synchronizeProcess();
-
-        memcpyInitiator->memsetPattern(info);
+        if (pair != nullptr) {
+            sampleError = pair->prepareOwnerBuffers(info, n + 1);
+            if (!sampleError.empty()) {
+                break;
+            }
+        } else {
+            nodeHelper->synchronizeProcess();
+            memcpyInitiator->memsetPattern(info);
+        }
         // block stream, and enqueue copy
         for (int i = 0; i < info.srcBuffers.size(); i++) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
@@ -808,9 +894,9 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         nodeHelper->synchronizeProcess();
 
         if (!gSettings.skipVerification) {
-            memcpyInitiator->memcmpPattern(info);
+            if (pair != nullptr) pair->verifyOwnerBuffers(info);
+            else memcpyInitiator->memcmpPattern(info);
         }
-
         for (int i = 0; i < info.verificationBuffers.size(); i++) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
             HG_ASSERT(hgMemFree(info.verificationBuffers[i]));
@@ -818,6 +904,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         info.verificationBuffers.clear();
         info.verificationSizes.clear();
 
+        std::vector<double> sampleBandwidths;
         double sampleSumBandwidth = 0.0;
         for (int i = 0; i < bandwidthStats.size(); i++) {
             double bandwidth;
@@ -826,6 +913,10 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             bandwidth = memcpyInitiator->getAdjustedBandwidth(bandwidth);
             bandwidthStats[i](bandwidth);
             sampleSumBandwidth += (double) bandwidth;
+            if (collectPhaseResults) {
+                if (gSettings.verbose) sampleBandwidths.push_back(bandwidth);
+                continue;
+            }
 
             if (bandwidthValue == BandwidthValue::SUM_BW || bandwidthValue == BandwidthValue::TOTAL_BW || i == 0) {
                 // Verbose print only the values that are used for the final output
@@ -834,6 +925,10 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             }
         }
 
+        if (collectPhaseResults) {
+            sampleError = pair->finishPhaseSample(info, sampleBandwidths);
+            if (!sampleError.empty()) break;
+        }
         sumBandwidthStat(sampleSumBandwidth);
 
         if (bandwidthValue == BandwidthValue::TOTAL_BW) {
@@ -861,6 +956,8 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
     HG_ASSERT(hgEventDestroy(totalEnd));
 
     info.freeInfo(memcpyInitiator);
+
+    if (!sampleError.empty()) pair->throwCoordinatedError(sampleError);
 
     if (bandwidthValue == BandwidthValue::SUM_BW) {
         recordCoefficientOfVariation(sumBandwidthStat.coefficientOfVariation());

@@ -118,6 +118,9 @@ mpirun -np 2 ./build/sailbandwidth -p multinode           # run all testcases wi
 mpirun -np 2 ./build/sailbandwidth -l                     # MPI build: list testcases, including multinode
 ```
 
+The executable returns a nonzero status if a selected testcase fails or a testcase selector is invalid.
+A capability waiver alone does not cause a failure exit.
+
 ### General options
 
 The following are commonly used runtime options. Run `./build/sailbandwidth -h` for all public
@@ -133,12 +136,13 @@ options; additional advanced options are defined in
 | `-t, --testcase <id>` | – | Run specific testcase(s), by name or index |
 | `-p, --testcasePrefixes <prefix>` | – | Run testcases matching a prefix |
 | `-v, --verbose` | off | Verbose output |
-| `-s, --skipVerification` | off | Skip data verification after each copy |
+| `-s, --skipVerification` | off | Skip data verification, including preparation checks in multinode pair tests |
 | `-d, --disableAffinity` | off | Disable automatic CPU affinity control |
 | `-i, --testSamples <n>` | 3 | Benchmark iterations per testcase |
 | `-m, --useMean` | off | Report the mean instead of the median |
 | `-H, --useHugePages` | off | Request Transparent Huge Pages for host transfer buffers |
-| `-P, --targetNumPairs <n>` | -1 | Target number of rank pairs sampled for multinode device-to-device pair tests; `-1` tests all pairs. Pairs run in rank order when omitted, or shuffled order when explicitly specified |
+| `-P, --targetNumPairs <n>` | -1 | Target number of rank pairs sampled for multinode device-to-device pair tests; `-1` tests all pairs. The sequential schedule uses rank order when omitted and shuffled order when explicitly specified. The concurrent schedule groups the selected pairs into phases |
+| `--maxConcurrentPairs <N>` | -1 | Multinode pair schedule: `-1` preserves the sequential path; `0` enables automatic endpoint-disjoint phases; positive `N` limits each phase to `N` pairs, at most `floor(MPI ranks / 2)` (see [Concurrent pair schedule](#concurrent-pair-schedule)) |
 | `-F, --format <format>` | text | Output format: text, json, or perf |
 | `--pair <UUID0> <UUID1>` | – | Select two PPUs by UUID for pairwise device-to-device tests; bind the two ranks in MPI mode |
 
@@ -194,7 +198,9 @@ use `--skipVerification` to disable this. On a
 verification failure the run prints an aligned report that identifies the affected transfer —
 including each endpoint's host, rank and PCI BDF and the first bad offset — and, when both endpoints
 are locally readable, distinguishes whether the observed mismatch was already present in the source
-or appeared during the transfer. It also writes a dump of the mismatching values and aborts.
+or appeared during the transfer. It also writes a dump of the mismatching values and aborts on the
+original sequential path. The opt-in concurrent schedule finishes all checks in the failing phase
+and collects their reports before exiting (see [Concurrent pair schedule](#concurrent-pair-schedule)).
 
 The check fills the source buffer with the pattern the destination should end up with, and pre-fills
 the destination with a different marker. Afterwards a word still holding the marker is consistent
@@ -229,7 +235,7 @@ The following environment variables assist link fault diagnosis:
 
 | Variable | Description |
 |---|---|
-| `SAILBW_VERIFY=<srcId>,<dstId>` | Deliberately corrupt the matching link to exercise the failure path. Ids are device ordinals (single-node) or MPI ranks (multinode; forward with `mpirun -x`). |
+| `SAILBW_VERIFY=<srcId>,<dstId>[;<srcId>,<dstId>...]` | Deliberately corrupt matching transfers to exercise the failure path. Quote a semicolon-separated list to inject multiple faults. Ids are device ordinals (single-node) or MPI ranks (multinode; forward with `mpirun -x`). |
 | `SAILBW_DUMP_PATH=<dir>` | Directory for the human-readable dump of mismatching values. The dump is written on every verification failure whether or not this is set; it defaults to the current directory. Each rank writes to its own node, so point this at a shared directory to collect all dumps. |
 | `SAILBW_DUMP_SIZE=<N\|ALL>` | Number of bad values to dump (default 100; `ALL` dumps every mismatch). |
 
@@ -267,6 +273,7 @@ Example output from two Zhenwu M890 nodes with eight PPUs per node (16 MPI proce
 
 ```text
 Running multinode_device_to_device_memcpy_write_ce.
+Data flow: row -> column
 memcpy CE PPU(row) <- PPU(column) bandwidth (GB/s)
            0         1         2         3         4         5         6         7         8         9        10        11        12        13        14        15
  0       N/A    384.14    384.19    384.17    384.29    384.29    384.30    384.29    384.16    384.15    384.16    384.16    384.16    384.14    384.15    384.16
@@ -417,6 +424,7 @@ Example output (`multinode_device_to_device_memcpy_write_ce`, bandwidth in GB/s;
 
 ```
 Running multinode_device_to_device_memcpy_write_ce.
+Data flow: row -> column
 memcpy CE PPU(row) <- PPU(column) bandwidth (GB/s)
            0         1
  0       N/A    384.11
@@ -425,6 +433,91 @@ memcpy CE PPU(row) <- PPU(column) bandwidth (GB/s)
 SUM multinode_device_to_device_memcpy_write_ce 768.24
 
 COEFFICIENT_OF_VARIATION multinode_device_to_device_memcpy_write_ce 0.00
+```
+
+## Concurrent Pair Schedule
+
+The CE and SM `multinode_device_to_device_memcpy_*` and
+`multinode_device_to_device_bidirectional_memcpy_*` testcases accept one schedule option,
+`--maxConcurrentPairs N`. TMA reference testcases retain their existing unsupported-capability filter:
+
+| N | Schedule |
+|---|---|
+| `-1` (default) | Sequential pair order and cache policy; the first verification mismatch is fatal |
+| `0` | Enable concurrent endpoint-disjoint phases, with up to `floor(worldSize / 2)` pairs per phase |
+| `1..floor(worldSize / 2)` | Enable the same phase execution and diagnostics, with at most N pairs per phase |
+
+Non-integers, values below -1, and positive values above `floor(worldSize / 2)` are rejected. MPI launches use a single program and argument list (SPMD). For a 16-rank job the
+maximum is 8, even for bidirectional tests: N counts pairs, not individual copies. N=1 uses the phase
+order and local release; it is not the sequential path. Rank counts and N do not need to be powers
+of two. Use a distinct PPU per rank in one ICN domain. Repeated PPU UUIDs produce a sequential warning or a concurrent startup error.
+Nonempty D2D pair tests require fabric memory handle support on every rank. Concurrent
+release also requires mapped host memory support. The multinode all-to-one write SM,
+all-from-one read SM and bisect write CE cases also require fabric handles. The initial target is up to two nodes and 16
+PPUs. Host, collective and device-local tests retain their existing transfer paths.
+
+- Phases follow the circle method over all ranks. With all pairs selected and N=0, single-direction
+  tests run 2(n-1) phases (2n for odd n). Bidirectional tests run n-1 phases (n for odd n) with the
+  default cache policy, or 2(n-1) phases (2n for odd n) with `--disablePerformanceCache`.
+  Two eight-PPU nodes therefore run 30 single-direction phases and 15 or 30 bidirectional phases
+  of eight pairs. A PPU belongs to only one pair in a phase. Bidirectional pairs intentionally send
+  and receive concurrently, using four distinct allocations per pair; buffers are not shared with
+  other pairs or reused across phases.
+- Every matrix cell retains the sequential direction. Cell (a,b) in a read test is a reading b
+  (data b->a); in a write test it is a writing b (data a->b). Bidirectional Read1/Write1 records the
+  row rank's copy, Read2/Write2 records the column rank's copy. With caching enabled, each unordered
+  pair is measured once and selected mirrored cells swap the two directional values. With
+  `--disablePerformanceCache`, each selected ordered pair is measured independently, without mirror
+  reuse. Total sums the two directions. Only selected cells are populated. SUM is a sum of cells,
+  not an aggregate throughput measured over a common interval. The `Data flow` line labels the payload
+  direction above each labeled text matrix. Text parsers that use fixed line offsets must allow for this line. The existing headings retain their read/write arrow convention:
+  Read/Read1 and Write2 use `column -> row`; Write/Write1 and Read2 use `row -> column`.
+  Total is their sum. JSON `matrix_layout` identifies each block of the existing matrix by
+  `key`, zero-based `first_row`, `row_count` and `data_flow`. Perf keys retain row/column order.
+- A pre-release MPI barrier ensures all ranks have enqueued the sample before setting their local
+  host flags. It encourages overlapping measurements, not exact simultaneous starts or finishes.
+  Timing uses each copy's own events. All copies, verification and diagnostics finish before another
+  sample or phase can start. Release uses no ICN polling.
+- `-P` still selects the pair set. In concurrent mode the phase table depends on that set, not its
+  shuffled input order. An explicit `-P` prints a note about this distinction. The existing `-P` shuffle/sampling permutation can differ across C++ standard
+  library versions; use the same toolchain for reproducible sampled comparisons. Selecting concurrent pair tests with `-P 0` is an error.
+- `--pair UUID0 UUID1` still requires exactly two MPI ranks. With N=0 or 1 and both directions selected,
+  it runs two single-direction phases (0,1 then 1,0), or one bidirectional phase with caching enabled
+  (two with `--disablePerformanceCache`). It outputs a 2x2 matrix indexed by ranks, not by device
+  ordinals. N>1 is rejected in that job.
+
+For production checks, leave data verification enabled. Sequential and concurrent pair samples use a direction-specific
+source pattern. Each rank maps only the allocations it owns or accesses as executor. Owning ranks initialize their local source and destination allocations before release,
+then independently compare the full adjusted transfer range on both owners before warmup. The source must
+match its transport pattern and the destination must match its prefill. All ranks must pass this gate
+before any copy in the sample starts. Preparation failures are collected across the sample and stop
+the run. After copying, both endpoints must match the source pattern. Sequential post-copy verification
+stops at its first mismatch. Concurrent post-copy verification records a mismatch and continues the other checks. All ranks finish checking
+the current sample, including multiple faulty transports. Rank 0 then outputs every collected report,
+with testcase, phase, sample, transport, host/rank/BDF, offsets and expected/actual/XOR values. Separate
+dump files include rank, PID, phase, sample and direction to avoid overwrites. The log lists up to 100
+mismatching words per report; `SAILBW_DUMP_SIZE` controls the separate file, and `ALL` streams all
+mismatches to disk with bounded in-memory storage.
+
+On a data mismatch, release timeout, or invalid event timing, results for the affected testcase are
+not published as valid measurements. After a coordinated preparation or concurrent-phase failure,
+all output formats mark the remaining selected tests as `Skipped`. All ranks release their resources
+and exit nonzero after the current checks and reports.
+`-v` adds phase plans, endpoint identities, owner verification status and ordered per-copy samples,
+printed only by rank 0 outside the timed interval. JSON puts these verbose entries in
+`phase_diagnostics`; text prints them outside the matrices, and perf output omits them like other
+verbose output.
+
+This phase-completion guarantee requires live MPI ranks and working driver APIs. Unrecoverable driver
+errors, process loss or a permanently hung device cannot safely be made to finish a phase; the fatal
+abort path remains, with phase context where available. Buffer verification detects sampled final
+contents, not every transient hardware event. Use the concurrent schedule only where endpoint-disjoint
+pairs share no physical link, and do not overlap other workloads on the selected PPUs.
+
+```bash
+mpirun -np 16 -npernode 8 --hostfile <path/to/host.cfg> ./build/sailbandwidth -p multinode_device_to_device_memcpy multinode_device_to_device_bidirectional_memcpy --maxConcurrentPairs 0
+mpirun -np 4 -H node0:2,node1:2 ./build/sailbandwidth -p multinode_device_to_device_memcpy --maxConcurrentPairs 2 -v
+mpirun -np 2 -H node0:1,node1:1 ./build/sailbandwidth -t multinode_device_to_device_memcpy_write_ce --pair "GPU-<uuid-0>" "GPU-<uuid-1>" --maxConcurrentPairs 0
 ```
 
 ## Copyright

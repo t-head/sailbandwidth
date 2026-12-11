@@ -206,6 +206,8 @@ class Testcase {
     static FilterResult filterSupportsTMA();
 #ifdef MULTINODE
     static FilterResult filterHasMultiplePPUsMultinode();
+    static FilterResult filterFabricHandle();
+    static FilterResult filterDevicePairFabric();
 #endif
     // helper functions
     void forEachAllToOneBufferPairing(unsigned long long size, MemcpyOperation &memcpyInstance, bool isAllToOne, allToOneOneToAllCallback callback);
@@ -297,6 +299,9 @@ class Testcase {
 
     std::string testKey();
     std::string testDesc();
+
+    // Strongest supported rank-pair schedule, independent of the command-line setting.
+    virtual PairScheduleMode supportedPairSchedule() const { return PairScheduleMode::None; }
 
     // Returns true if the testcase can be run on the current system
     virtual FilterResult filter() {
@@ -581,10 +586,17 @@ class MultinodeDeviceToDeviceTransfer : public Testcase {
  public:
     MultinodeDeviceToDeviceTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~MultinodeDeviceToDeviceTransfer() {}
+    PairScheduleMode supportedPairSchedule() const override {
+        return initiator_ == CopyInitiator::TMA ? PairScheduleMode::Sequential : PairScheduleMode::Concurrent;
+    }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
  private:
+    void runConcurrentPairs(unsigned long long size, unsigned long long loopCount, bool read,
+                            PeerValueMatrix<double> &bandwidthValues);
+    void runSequentialPairs(unsigned long long size, unsigned long long loopCount, bool read,
+                            PeerValueMatrix<double> &bandwidthValues);
     ContextPreference getContextPreference() const;
     MemcpyInitiator* createMemcpyInitiator() const;
     static std::string generateKey(CopyInitiator initiator, AccessType accessType);
@@ -600,10 +612,19 @@ class MultinodeDeviceToDeviceBidirTransfer : public Testcase {
  public:
     MultinodeDeviceToDeviceBidirTransfer(CopyInitiator initiator, AccessType accessType);
     virtual ~MultinodeDeviceToDeviceBidirTransfer() {}
+    PairScheduleMode supportedPairSchedule() const override {
+        return initiator_ == CopyInitiator::TMA ? PairScheduleMode::Sequential : PairScheduleMode::Concurrent;
+    }
     void run(unsigned long long size, unsigned long long loopCount) override;
     FilterResult filter() override;
 
  private:
+    void runConcurrentPairs(unsigned long long size, unsigned long long loopCount, bool read,
+                            PeerValueMatrix<double> &bandwidthValues1, PeerValueMatrix<double> &bandwidthValues2,
+                            PeerValueMatrix<double> &bandwidthValuesTotal);
+    void runSequentialPairs(unsigned long long size, unsigned long long loopCount, bool read,
+                            PeerValueMatrix<double> &bandwidthValues1, PeerValueMatrix<double> &bandwidthValues2,
+                            PeerValueMatrix<double> &bandwidthValuesTotal);
     ContextPreference getContextPreference() const;
     MemcpyInitiator* createMemcpyInitiator() const;
     static std::string generateKey(CopyInitiator initiator, AccessType accessType);
