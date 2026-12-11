@@ -368,7 +368,7 @@ int main(int argc, char **argv) {
     program.add_argument("--nBlocks").help("Block count for SM bulk/striding copy and pointer-chase tests [default: -1, automatic]").store_into(gSettings.nBlocks);
     program.add_argument("--nThreads").help("Threads per block for SM bulk/striding copy [default: -1, automatic]").store_into(gSettings.nThreads);
     program.add_argument("--displayUR").help("Show utilization ratio matrices in D2D Tests").store_into(gSettings.displayUR);
-    program.add_argument("--enableSplitSizeReadOptimize").help("Enable special-case read optimization [true|false, default: true]")
+    program.add_argument("--enableSplitSizeReadOptimize").help("Split single-node and multinode CE reads [true|false, default: true]")
         .default_value(gSettings.enableSplitSizeReadOptimize)
         .nargs(argparse::nargs_pattern::optional)
         .action([](const std::string &value) {

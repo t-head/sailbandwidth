@@ -302,11 +302,17 @@ void DeviceToDeviceTransfer::run(unsigned long long size, unsigned long long loo
         return;
     }
 
-    PeerValueMatrix<double> bandwidthValues(deviceCount, deviceCount, key);
-    MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(), accessStrategy_->getContextPreference());
+    const auto splitSizes = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? splitReadSize(size, ReadCeCaseType::DeviceToDevice)
+        : std::vector<unsigned long long>{size};
+    if (splitSizes.empty()) return;
 
-    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read && ppuVpipeIdEnable) {
-        memcpyInstance.icnReadConfig.useSingleLinkForIcnRead = gSettings.useSingleLinkForIcnRead;
+    PeerValueMatrix<double> bandwidthValues(deviceCount, deviceCount, key);
+    MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(), accessStrategy_->getContextPreference(),
+                                   splitSizes.size() > 1 ? MemcpyOperation::TOTAL_BW : MemcpyOperation::USE_FIRST_BW);
+
+    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
+        memcpyInstance.icnReadConfig = getReadCeConfig();
     }
 
     for (int srcDeviceId = 0; srcDeviceId < deviceCount; srcDeviceId++) {
@@ -318,14 +324,21 @@ void DeviceToDeviceTransfer::run(unsigned long long size, unsigned long long loo
                 continue;
             }
 
-            auto bufferPair = bufferStrategy_->createBufferPair(size, srcDeviceId, peerDeviceId);
-
-            if (peerDeviceId != srcDeviceId && !bufferStrategy_->enablePeerAccess(*bufferPair)) {
-                continue;
+            std::vector<std::unique_ptr<BufferPair>> bufferPairs;
+            std::vector<const MemcpyBuffer*> srcBuffers, dstBuffers;
+            for (auto splitSize : splitSizes) {
+                auto bufferPair = bufferStrategy_->createBufferPair(splitSize, srcDeviceId, peerDeviceId);
+                if (peerDeviceId != srcDeviceId && !bufferStrategy_->enablePeerAccess(*bufferPair)) {
+                    break;
+                }
+                auto [src, dst] = accessStrategy_->getOrderedBuffers(*bufferPair->src, *bufferPair->peer);
+                srcBuffers.push_back(src);
+                dstBuffers.push_back(dst);
+                bufferPairs.push_back(std::move(bufferPair));
             }
+            if (bufferPairs.size() != splitSizes.size()) continue;
 
-            auto [src, dst] = accessStrategy_->getOrderedBuffers(*bufferPair->src, *bufferPair->peer);
-            bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(*src, *dst);
+            bandwidthValues.value(srcDeviceId, peerDeviceId) = memcpyInstance.doMemcpy(srcBuffers, dstBuffers);
         }
     }
 
@@ -435,6 +448,13 @@ void DeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned long lon
     MemcpyOperation memcpyInstance(loopCount, createMemcpyInitiator(),
                                    accessStrategy_->getContextPreference(),
                                    MemcpyOperation::VECTOR_BW);
+    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
+        memcpyInstance.icnReadConfig = getReadCeConfig();
+    }
+    const auto splitSizes = (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read)
+        ? splitReadSize(size, ReadCeCaseType::DeviceToDevice)
+        : std::vector<unsigned long long>{size};
+    if (splitSizes.empty()) return;
 
     std::vector<std::pair<int, int>> pairs;
     for (int srcDeviceId = 0; srcDeviceId < deviceCount; srcDeviceId++) {
@@ -451,27 +471,34 @@ void DeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned long lon
 
     cachedPairLoop(pairs, bandwidthValues1, bandwidthValues2, bandwidthValuesTotal,
         [&](int srcDeviceId, int peerDeviceId) -> std::vector<double> {
-            auto pair1 = bufferStrategy_->createBufferPair(size, srcDeviceId, peerDeviceId);
-            auto pair2 = bufferStrategy_->createBufferPair(size, srcDeviceId, peerDeviceId);
+            std::vector<std::unique_ptr<BufferPair>> bufferPairs;
+            std::vector<const MemcpyBuffer*> srcBuffers(2 * splitSizes.size());
+            std::vector<const MemcpyBuffer*> peerBuffers(2 * splitSizes.size());
+            for (size_t i = 0; i < splitSizes.size(); i++) {
+                auto pair1 = bufferStrategy_->createBufferPair(splitSizes[i], srcDeviceId, peerDeviceId);
+                auto pair2 = bufferStrategy_->createBufferPair(splitSizes[i], srcDeviceId, peerDeviceId);
 
-            if (peerDeviceId != srcDeviceId) {
-                if (!bufferStrategy_->enablePeerAccess(*pair1)) {
-                    return {};
-                }
-                if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read && !gSettings.disableVm) {
-                    if (!static_cast<DeviceBufferVm&>(*pair2->peer).enableReadOnlyAccessFromPeer(
-                            static_cast<DeviceBufferVm&>(*pair2->src))) {
+                if (peerDeviceId != srcDeviceId) {
+                    if (!bufferStrategy_->enablePeerAccess(*pair1)) {
                         return {};
                     }
+                    if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read && !gSettings.disableVm) {
+                        if (!static_cast<DeviceBufferVm&>(*pair2->peer).enableReadOnlyAccessFromPeer(
+                                static_cast<DeviceBufferVm&>(*pair2->src))) {
+                            return {};
+                        }
+                    }
                 }
+
+                srcBuffers[i] = pair1->peer.get();
+                peerBuffers[i] = pair1->src.get();
+                srcBuffers[splitSizes.size() + i] = pair2->src.get();
+                peerBuffers[splitSizes.size() + i] = pair2->peer.get();
+                bufferPairs.push_back(std::move(pair1));
+                bufferPairs.push_back(std::move(pair2));
             }
 
-            // pair1->src = src1, pair1->peer = peer1
-            // pair2->src = src2, pair2->peer = peer2
-            std::vector<const MemcpyBuffer*> srcBuffers = {pair1->peer.get(), pair2->src.get()};
-            std::vector<const MemcpyBuffer*> peerBuffers = {pair1->src.get(), pair2->peer.get()};
-
-            return memcpyInstance.doMemcpyVector(srcBuffers, peerBuffers);
+            return memcpyInstance.doMemcpyVector(srcBuffers, peerBuffers, splitSizes.size());
         });
 
     std::string suffix1 = (accessType_ == AccessType::Read) ? "Read1" : "Write1";
@@ -834,11 +861,7 @@ void AllToOneTransfer::run(unsigned long long size, unsigned long long loopCount
                                    MemcpyOperation::TOTAL_BW);
 
     if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
-        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
-        if (ppuVpipeIdEnable) {
-            memcpyInstance.icnReadConfig.useSingleLinkForIcnRead = gSettings.useSingleLinkForIcnRead;
-            memcpyInstance.icnReadConfig.enableVpipeIdReadOptimize = gSettings.enableVpipeIdReadOptimize;
-        }
+        memcpyInstance.icnReadConfig = getReadCeConfig();
     }
 
     allToOneHelper(size, memcpyInstance, bandwidthValues);
@@ -917,11 +940,7 @@ void OneToAllTransfer::run(unsigned long long size, unsigned long long loopCount
                                    MemcpyOperation::TOTAL_BW);
 
     if (initiator_ == CopyInitiator::CE && accessType_ == AccessType::Read) {
-        memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize = gSettings.enableSplitSizeReadOptimize;
-        if (ppuVpipeIdEnable) {
-            memcpyInstance.icnReadConfig.useSingleLinkForIcnRead = gSettings.useSingleLinkForIcnRead;
-            memcpyInstance.icnReadConfig.enableVpipeIdReadOptimize = gSettings.enableVpipeIdReadOptimize;
-        }
+        memcpyInstance.icnReadConfig = getReadCeConfig();
     }
 
     oneToAllHelper(size, memcpyInstance, bandwidthValues);

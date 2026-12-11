@@ -684,10 +684,15 @@ double MemcpyOperation::doMemcpy(const std::vector<const MemcpyBuffer*> &srcBuff
     return result[0];
 }
 
-std::vector<double> MemcpyOperation::doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers) {
+std::vector<double> MemcpyOperation::doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, size_t copiesPerResult) {
+    ASSERT(copiesPerResult > 0);
     MemcpyDispatchInfo dispatchInfo = nodeHelper->dispatchMemcpy(srcBuffers, dstBuffers, memcpyInitiator->getP2PType(), ctxPreference);
     dispatchInfo.icnReadConfig = icnReadConfig;
-    auto results = doMemcpyCore(dispatchInfo);
+    auto results = doMemcpyCore(dispatchInfo, copiesPerResult);
+    for (size_t i = 0; i < dispatchInfo.originalRanks.size(); i += copiesPerResult) {
+        dispatchInfo.originalRanks[i / copiesPerResult] = dispatchInfo.originalRanks[i];
+    }
+    dispatchInfo.originalRanks.resize(dispatchInfo.originalRanks.size() / copiesPerResult);
 
     return nodeHelper->calculateVectorBandwidth(results, dispatchInfo.originalRanks);
 }
@@ -698,8 +703,9 @@ void MemcpyOperation::recordCoefficientOfVariation(double cv) {
     }
 }
 
-std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
-    std::vector<PerformanceStatistic> bandwidthStats(info.srcBuffers.size());
+std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size_t copiesPerResult) {
+    ASSERT(copiesPerResult > 0);
+    std::vector<PerformanceStatistic> bandwidthStats(info.srcBuffers.size() / copiesPerResult);
     bool isNdiesCeTest = memcpyInitiator->getP2PType() == P2PType::CE && sm >= 89 && !info.icnReadConfig.useSingleLinkForIcnRead;
     PerformanceStatistic totalBandwidth;
     PerformanceStatistic sumBandwidthStat;
@@ -750,6 +756,9 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
             if (isNdiesCeTest) {
                 HG_ASSERT(hgEventRecord(totalStart, info.die0streams[0]));
+                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
+                    HG_ASSERT(hgStreamWaitEvent(info.die1streams[0], totalStart, 0));
+                }
             } else {
                 HG_ASSERT(hgEventRecord(totalStart, info.mainstreams[0]));
             }
@@ -758,7 +767,10 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         for (int i = 0; i < info.srcBuffers.size(); i++) {
             // ensure that all copies are launched at the same time
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-            if (i > 0) info.waitStart(i, 0);
+            if (i > 0) {
+                int groupStart = static_cast<int>(i - i % copiesPerResult);
+                info.waitStart(i, i == groupStart ? 0 : groupStart);
+            }
             info.recordStart(i);
         }
 
@@ -783,7 +795,12 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
                 info.adjustedCopySizes[i] = memcpyInitiator->memcpyFunc(desc, &info);
             }
 
-            info.recordStop(i);
+            int groupStart = static_cast<int>(i - i % copiesPerResult);
+            if (i != groupStart) {
+                info.recordStop(i);
+                info.waitStop(groupStart, i);
+            }
+            if ((i + 1) % copiesPerResult == 0) info.recordStop(groupStart);
             if (bandwidthValue == BandwidthValue::TOTAL_BW && i != 0) {
                 // make stream0 wait on the all the others so we can measure total completion time
                 info.waitStop(0, i);
@@ -794,6 +811,11 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         if (info.srcBuffers.size() > 0) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
             if (isNdiesCeTest) {
+                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
+                    for (int i = 0; i < info.srcBuffers.size(); i++) {
+                        HG_ASSERT(hgStreamWaitEvent(info.die0streams[0], info.die1StopFlags[i], 0));
+                    }
+                }
                 HG_ASSERT(hgEventRecord(totalEnd, info.die0streams[0]));
             } else {
                 HG_ASSERT(hgEventRecord(totalEnd, info.mainstreams[0]));
@@ -821,7 +843,13 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         double sampleSumBandwidth = 0.0;
         for (int i = 0; i < bandwidthStats.size(); i++) {
             double bandwidth;
-            info.elapsedTime(i, &bandwidth, loopCount);
+            int buffIdx = static_cast<int>(i * copiesPerResult);
+            info.elapsedTime(buffIdx, &bandwidth, loopCount);
+            if (copiesPerResult > 1) {
+                size_t copySize = 0;
+                for (size_t j = 0; j < copiesPerResult; j++) copySize += info.adjustedCopySizes[buffIdx + j];
+                bandwidth *= static_cast<double>(copySize) / info.adjustedCopySizes[buffIdx];
+            }
 
             bandwidth = memcpyInitiator->getAdjustedBandwidth(bandwidth);
             bandwidthStats[i](bandwidth);
@@ -829,7 +857,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
 
             if (bandwidthValue == BandwidthValue::SUM_BW || bandwidthValue == BandwidthValue::TOTAL_BW || i == 0) {
                 // Verbose print only the values that are used for the final output
-                VERBOSE << "\tSample " << n << ": " << info.srcBuffers[i]->getBufferString() << " -> " << info.dstBuffers[i]->getBufferString() << ": " <<
+                VERBOSE << "\tSample " << n << ": " << info.srcBuffers[buffIdx]->getBufferString() << " -> " << info.dstBuffers[buffIdx]->getBufferString() << ": " <<
                     std::fixed << std::setprecision(2) << (double)bandwidth * 1e-9 << " GB/s\n";
             }
         }

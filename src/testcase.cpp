@@ -95,35 +95,11 @@ template void Testcase::latencyHelper<struct TMALatencyNode>(const MemcpyBuffer 
 
 void Testcase::forEachAllToOneBufferPairing(unsigned long long size, MemcpyOperation &memcpyInstance, bool isAllToOne, allToOneOneToAllCallback callback) {
     const bool isNonVmBuffer = memcpyInstance.getP2PType() == P2PType::SM || gSettings.disableVm;
-    const bool useSubReadCmd =
-        !gSettings.disableVm &&
-        (detectIcnRemoteType(deviceCount - 1) == sailbandwidthIcnRemoteType::Switch) &&
-        (memcpyInstance.getP2PType() == P2PType::CE) &&
-        (memcpyInstance.ctxPreference == PREFER_DST_CONTEXT) &&
-        (memcpyInstance.icnReadConfig.enableSplitSizeReadOptimize ||
-         memcpyInstance.icnReadConfig.enableVpipeIdReadOptimize);
-
-    std::vector<unsigned long long> splitSizes;
-    if (useSubReadCmd) {
-        int maxSplitCount = PPU_ICN_LINK_PER_DIE();
-        int splitCount = (size < maxSplitCount) ? static_cast<int>(size) : maxSplitCount;
-        if (splitCount == 0) {
-            return;
-        }
-        // Split the transfer across link-aligned chunks to improve parallel link utilization
-        unsigned long long baseSplitSize = size / splitCount;
-        unsigned long long remainder = size % splitCount;
-
-        for (int i = 0; i < splitCount; i++) {
-            unsigned long long currentSplitSize = baseSplitSize;
-            if (i == splitCount - 1) {
-                currentSplitSize += remainder;
-            }
-            splitSizes.push_back(currentSplitSize);
-        }
-    } else {
-        splitSizes.push_back(size);
+    std::vector<unsigned long long> splitSizes = {size};
+    if (memcpyInstance.getP2PType() == P2PType::CE && memcpyInstance.ctxPreference == PREFER_DST_CONTEXT) {
+        splitSizes = splitReadSize(size, isAllToOne ? ReadCeCaseType::AllToOne : ReadCeCaseType::OneToAll);
     }
+    if (splitSizes.empty()) return;
 
     std::vector<std::vector<MemcpyBuffer*>> allBuffersPreallocated(deviceCount);
 
