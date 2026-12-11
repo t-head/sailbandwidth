@@ -21,7 +21,7 @@ cmake_minimum_required(VERSION 3.20)
 set(SDK_PATH $ENV{PPU_SDK})
 message(STATUS "SDK_PATH=${SDK_PATH}")
 
-set(PPU_ARCHS "ppu_10,ppu_15" CACHE STRING "PPU ARCH version")
+set(PPU_ARCHS "all-ppu" CACHE STRING "PPU ARCH version")
 message(STATUS "PPU_ARCHS=${PPU_ARCHS}")
 
 set(CMAKE_C_COMPILER ${SDK_PATH}/bin/hgcc)
@@ -77,9 +77,10 @@ set(HGGC_LIB hg_wrapper hggc)
 set(HGGCRT_LIB hggc_wrapper)
 find_library(HGML_LIB hgml PATHS ${SDK_PATH}/lib NO_DEFAULT_PATH REQUIRED)
 
-string(REPLACE "," ";" SPLIT_ARCHS ${PPU_ARCHS})
+string(REPLACE "," ";" SPLIT_ARCHS "${PPU_ARCHS}")
 set(PPU_SPLIT_ARCHS)
 foreach(_arch IN LISTS SPLIT_ARCHS)
+  string(STRIP "${_arch}" _arch)
   list(APPEND PPU_SPLIT_ARCHS -arch=${_arch})
 endforeach()
 

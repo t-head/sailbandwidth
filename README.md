@@ -61,7 +61,8 @@ The following are commonly used build options. For the complete list, see [`buil
 
 - `--use_mpi` — build the multinode version. MPI is required; `multinode` testcases are registered
   only when the executable runs with more than one MPI process.
-- `--ppu_archs <archs>` — target PPU architectures: `ppu_10`, `ppu_15`, or both (the default).
+- `--ppu_archs <archs>` — comma-separated target PPU architectures, such as `ppu_10,ppu_15`.
+  The default is `all-ppu`, covering all real PPU architectures supported by the active toolchain.
   Restricting this to the architecture of the target machine shortens the build.
 - `--rebuild` — remove the `build` directory and configure from scratch. Required when switching
   between single-node and multinode builds, as the previous CMake cache is otherwise reused.
