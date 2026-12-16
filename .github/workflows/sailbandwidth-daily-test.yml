@@ -22,7 +22,7 @@ concurrency:
 env:
   # Validated on the experiment across M890P CX8 and 810E EIC. Workers verify
   # the installed SDK against the producer handoff before starting any Case.
-  DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:f0ad0a13b1c5723c0a5af87a6f06a82f79bd20a499088a320ee210068318c367
+  DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:d7acc2a61efbf9616a8fcdcba0c2506c18a8885ee26b7372d27e12bab94da304
   SMOKE_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
   PRODUCER_RUN: ${{ github.event.workflow_run.id }}
   PRODUCER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
