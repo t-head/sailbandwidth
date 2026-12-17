@@ -39,6 +39,15 @@ size_t MemcpyBuffer::getBufferSize() const {
     return bufferSize;
 }
 
+// Derive a distinct non-zero source seed per buffer chunk to detect swapped/misrouted chunks.
+static unsigned int getChunkVerifySrcSeed(size_t chunkIndex) {
+    unsigned int seed = VERIFY_SRC_SEED ^ static_cast<unsigned int>(chunkIndex * 0x9E3779B9u);
+    if (seed == 0 || seed == VERIFY_DST_SEED) {
+        seed ^= 0xA5A55A5Au;
+    }
+    return seed;
+}
+
 void xorshift2MBPattern(unsigned int* buffer, unsigned int seed) {
     unsigned int oldValue = seed;
     unsigned int n = 0;
@@ -84,7 +93,15 @@ void MemcpyInitiatorCE::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), info.nodeHelper);
+    }
+}
+
+// Reset destination buffers to VERIFY_DST_SEED after warmup so missed timed copies cannot pass verification.
+void MemcpyInitiatorCE::resetDstPattern(MemcpyDispatchInfo &info) const {
+    for (int i = 0; i < info.dstBuffers.size(); i++) {
+        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
     }
 }
 
@@ -92,7 +109,14 @@ void MemcpyInitiatorSM::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), info.nodeHelper);
+    }
+}
+
+void MemcpyInitiatorSM::resetDstPattern(MemcpyDispatchInfo &info) const {
+    for (int i = 0; i < info.dstBuffers.size(); i++) {
+        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
     }
 }
 
@@ -100,18 +124,30 @@ void MemcpyInitiatorMulticastWrite::memsetPattern(MemcpyDispatchInfo &info) cons
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
         memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), info.nodeHelper);
+    }
+}
+
+void MemcpyInitiatorMulticastWrite::resetDstPattern(MemcpyDispatchInfo &info) const {
+    for (int i = 0; i < info.dstBuffers.size(); i++) {
+        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
     }
 }
 
 void MemcpyInitiatorSMSplitWarp::memsetPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_SRC_SEED, info.nodeHelper);
+        const unsigned int chunkSeed = getChunkVerifySrcSeed(info.verifyChunkIndices[i]);
+        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], chunkSeed, info.nodeHelper);
+        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], chunkSeed, info.nodeHelper);
         memclearByWarpParity(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], true /* clearOddWarpIndexed */, info.nodeHelper);
         memclearByWarpParity(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], false /* clearOddWarpIndexed */, info.nodeHelper);
     }
+}
+
+void MemcpyInitiatorSMSplitWarp::resetDstPattern(MemcpyDispatchInfo &info) const {
+    memsetPattern(info);
 }
 
 double MemcpyInitiatorCE::getAdjustedBandwidth(double bandwidth) {
@@ -141,9 +177,9 @@ enum VerifyTarget {
     VERIFY_SRC
 };
 
-// Verify that the buffer selected by 'target' matches the transferred pattern (VERIFY_SRC_SEED).
+// Verify that the buffer selected by 'target' matches the transferred pattern (expectedSeed).
 // initSeed is that buffer's pre-fill pattern, used only for the failure report.
-void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, VerifyTarget target, unsigned long long size, unsigned int initSeed, CompareKernelFunc compareKernel, std::shared_ptr<NodeHelper> nodeHelper) {
+void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, VerifyTarget target, unsigned long long size, unsigned int expectedSeed, unsigned int initSeed, CompareKernelFunc compareKernel, std::shared_ptr<NodeHelper> nodeHelper) {
     const MemcpyBuffer* verifiedBuf = (target == VERIFY_SRC) ? srcBuf : dstBuf;
     HGdeviceptr buffer = verifiedBuf->getBuffer();
     unsigned int* h_pattern;
@@ -155,7 +191,7 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 
     // Allocate 2MB of pattern
     HG_ASSERT(hgMemHostAlloc((void**)&h_pattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
-    xorshift2MBPattern(h_pattern, VERIFY_SRC_SEED);
+    xorshift2MBPattern(h_pattern, expectedSeed);
     HG_ASSERT(hgMemAlloc(&d_pattern, sizeof(char) * _2MiB));
     HG_ASSERT(hgMemcpyAsync(d_pattern, (HGdeviceptr)h_pattern, sizeof(char) * _2MiB, HG_STREAM_PER_THREAD));
 
@@ -179,7 +215,7 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
         // Regenerate the verified buffer's pre-fill pattern for the report; split-warp buffers were
         // half-cleared by warp parity, so no per-word init pattern exists for them.
         unsigned int* h_initPattern = nullptr;
-        if (initSeed != VERIFY_SRC_SEED) {
+        if (initSeed != expectedSeed) {
             HG_ASSERT(hgMemHostAlloc((void**)&h_initPattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
             xorshift2MBPattern(h_initPattern, initSeed);
         }
@@ -195,30 +231,31 @@ void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 void MemcpyInitiatorCE::memcmpPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], VERIFY_DST_SEED, memcmpKernel, info.nodeHelper);
+        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), VERIFY_DST_SEED, memcmpKernel, info.nodeHelper);
     }
 }
 
 void MemcpyInitiatorSM::memcmpPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], VERIFY_DST_SEED, memcmpKernel, info.nodeHelper);
+        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), VERIFY_DST_SEED, memcmpKernel, info.nodeHelper);
     }
 }
 
 void MemcpyInitiatorMulticastWrite::memcmpPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], VERIFY_DST_SEED, multicastMemcmpKernel, info.nodeHelper);
+        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), VERIFY_DST_SEED, multicastMemcmpKernel, info.nodeHelper);
     }
 }
 
 void MemcpyInitiatorSMSplitWarp::memcmpPattern(MemcpyDispatchInfo &info) const {
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+        const unsigned int chunkSeed = getChunkVerifySrcSeed(info.verifyChunkIndices[i]);
         // src and dst buffer contents must match after the bidirectional split warp copy
-        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], VERIFY_SRC_SEED, memcmpKernel, info.nodeHelper);
-        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_SRC, info.adjustedCopySizes[i], VERIFY_SRC_SEED, memcmpKernel, info.nodeHelper);
+        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_DST, info.adjustedCopySizes[i], chunkSeed, chunkSeed, memcmpKernel, info.nodeHelper);
+        memcmpPatternHelper(info.srcBuffers[i], info.dstBuffers[i], VERIFY_SRC, info.adjustedCopySizes[i], chunkSeed, chunkSeed, memcmpKernel, info.nodeHelper);
     }
 }
 
@@ -340,42 +377,42 @@ DeviceBufferVm::DeviceBufferVm(size_t bufferSize, int deviceIdx) : MemcpyBuffer(
     size_t granularity;
     HG_ASSERT(hgMemGetAllocationGranularity(&granularity, &prop, HG_MEM_ALLOC_GRANULARITY_MINIMUM));
     // Ensure size matches granularity requirements for the allocation
-    this->bufferSize = ROUND_UP(bufferSize, granularity);
+    allocationSize = ROUND_UP(bufferSize, granularity);
     
     if (ppuVpipeIdEnable) {
         // Allocate gid memory
-        HG_ASSERT(EitTableProvider::hgMemCreateEx(&gidHandle, this->bufferSize, &prop, HG_MEM_CREATE_COPY_PRIMITIVE));
-        HG_ASSERT(hgMemAddressReserve((HGdeviceptr *)&gidBuffer, this->bufferSize, 0, 0, 0));
-        HG_ASSERT(hgMemMap((HGdeviceptr)gidBuffer, this->bufferSize, 0, gidHandle, 0));
+        HG_ASSERT(EitTableProvider::hgMemCreateEx(&gidHandle, allocationSize, &prop, HG_MEM_CREATE_COPY_PRIMITIVE));
+        HG_ASSERT(hgMemAddressReserve((HGdeviceptr *)&gidBuffer, allocationSize, 0, 0, 0));
+        HG_ASSERT(hgMemMap((HGdeviceptr)gidBuffer, allocationSize, 0, gidHandle, 0));
 
         HGmemAccessDesc gidAccessDesc = {};
         gidAccessDesc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
         gidAccessDesc.location.id = deviceIdx;
         gidAccessDesc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        HG_ASSERT(hgMemSetAccess((HGdeviceptr)gidBuffer, this->bufferSize, &gidAccessDesc, 1));
+        HG_ASSERT(hgMemSetAccess((HGdeviceptr)gidBuffer, allocationSize, &gidAccessDesc, 1));
     }
     // Allocate physical memory
-    HG_ASSERT(hgMemCreate(&handle, this->bufferSize, &prop, 0));
-    HG_ASSERT(hgMemAddressReserve((HGdeviceptr *)&buffer, this->bufferSize, 0, 0, 0));
-    HG_ASSERT(hgMemMap((HGdeviceptr)buffer, this->bufferSize, 0, handle, 0));
+    HG_ASSERT(hgMemCreate(&handle, allocationSize, &prop, 0));
+    HG_ASSERT(hgMemAddressReserve((HGdeviceptr *)&buffer, allocationSize, 0, 0, 0));
+    HG_ASSERT(hgMemMap((HGdeviceptr)buffer, allocationSize, 0, handle, 0));
 
     HGmemAccessDesc accessDesc = {};
     accessDesc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
     accessDesc.location.id = deviceIdx;
     accessDesc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    HG_ASSERT(hgMemSetAccess((HGdeviceptr)buffer, this->bufferSize, &accessDesc, 1));
+    HG_ASSERT(hgMemSetAccess((HGdeviceptr)buffer, allocationSize, &accessDesc, 1));
 }
 
 DeviceBufferVm::~DeviceBufferVm() {
     HG_ASSERT(hgCtxSetCurrent(primaryCtx));
-    HG_ASSERT(hgMemUnmap((HGdeviceptr)buffer, bufferSize));
+    HG_ASSERT(hgMemUnmap((HGdeviceptr)buffer, allocationSize));
     HG_ASSERT(hgMemRelease(handle));
-    HG_ASSERT(hgMemAddressFree((HGdeviceptr)buffer, bufferSize));
+    HG_ASSERT(hgMemAddressFree((HGdeviceptr)buffer, allocationSize));
 
     if (ppuVpipeIdEnable) {
-        HG_ASSERT(hgMemUnmap((HGdeviceptr)gidBuffer, bufferSize));
+        HG_ASSERT(hgMemUnmap((HGdeviceptr)gidBuffer, allocationSize));
         HG_ASSERT(hgMemRelease(gidHandle));
-        HG_ASSERT(hgMemAddressFree((HGdeviceptr)gidBuffer, bufferSize));
+        HG_ASSERT(hgMemAddressFree((HGdeviceptr)gidBuffer, allocationSize));
     }
 
     HG_ASSERT(hgDevicePrimaryCtxRelease(deviceIdx));
@@ -410,7 +447,7 @@ bool DeviceBufferVm::enableReadOnlyAccessFromPeer(const DeviceBufferVm &peerBuff
         accessDesc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
         accessDesc.location.id = deviceIdx;
         accessDesc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        HG_ASSERT(hgMemSetAccess(peerBuffer.getBuffer(), peerBuffer.getBufferSize(), &accessDesc, 1));
+        HG_ASSERT(hgMemSetAccess(peerBuffer.getBuffer(), peerBuffer.allocationSize, &accessDesc, 1));
 
         return true;
     }
@@ -442,8 +479,16 @@ double MemcpyOperation::doMemcpy(const MemcpyBuffer &srcBuffer, const MemcpyBuff
 }
 
 MemcpyDispatchInfo::MemcpyDispatchInfo(P2PType p2pType, bool isSingleDie, std::vector<HGcontext> contexts, std::vector<const MemcpyBuffer*> srcBuffers,
-                                       std::vector<const MemcpyBuffer*> dstBuffers, std::vector<int> originalRanks, const IcnReadConfig& icnReadConfig) :
-    p2pType(p2pType), isSingleDie(isSingleDie), icnReadConfig(icnReadConfig), contexts(contexts), srcBuffers(srcBuffers), dstBuffers(dstBuffers), originalRanks(originalRanks) {
+                                       std::vector<const MemcpyBuffer*> dstBuffers, std::vector<int> originalRanks,
+                                       std::vector<size_t> verifyChunkIndices, const IcnReadConfig& icnReadConfig) :
+    p2pType(p2pType), isSingleDie(isSingleDie), icnReadConfig(icnReadConfig), contexts(contexts), srcBuffers(srcBuffers), dstBuffers(dstBuffers), originalRanks(originalRanks), verifyChunkIndices(std::move(verifyChunkIndices)) {
+    if (this->verifyChunkIndices.empty()) {
+        this->verifyChunkIndices.resize(this->srcBuffers.size());
+        for (size_t i = 0; i < this->srcBuffers.size(); ++i) {
+            this->verifyChunkIndices[i] = i;
+        }
+    }
+    ASSERT(this->verifyChunkIndices.size() == this->srcBuffers.size());
 }
 
 void MemcpyDispatchInfo::initInfo(const std::shared_ptr<MemcpyInitiator>& memcpyInitiator) {
@@ -684,10 +729,26 @@ double MemcpyOperation::doMemcpy(const std::vector<const MemcpyBuffer*> &srcBuff
     return result[0];
 }
 
-std::vector<double> MemcpyOperation::doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers) {
+std::vector<double> MemcpyOperation::doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, size_t copiesPerResult) {
+    ASSERT(copiesPerResult > 0);
+    ASSERT(srcBuffers.size() == dstBuffers.size());
+    ASSERT(srcBuffers.size() % copiesPerResult == 0);
     MemcpyDispatchInfo dispatchInfo = nodeHelper->dispatchMemcpy(srcBuffers, dstBuffers, memcpyInitiator->getP2PType(), ctxPreference);
+    ASSERT(dispatchInfo.srcBuffers.size() % copiesPerResult == 0);
+    ASSERT(dispatchInfo.originalRanks.size() % copiesPerResult == 0);
+    for (size_t i = 0; i < dispatchInfo.originalRanks.size(); i += copiesPerResult) {
+        for (size_t j = 1; j < copiesPerResult; ++j) {
+            ASSERT(dispatchInfo.originalRanks[i + j] == dispatchInfo.originalRanks[i]);
+        }
+    }
     dispatchInfo.icnReadConfig = icnReadConfig;
-    auto results = doMemcpyCore(dispatchInfo);
+    auto results = doMemcpyCore(dispatchInfo, copiesPerResult);
+    if (copiesPerResult > 1) {
+        for (size_t i = 0; i < dispatchInfo.originalRanks.size(); i += copiesPerResult) {
+            dispatchInfo.originalRanks[i / copiesPerResult] = dispatchInfo.originalRanks[i];
+        }
+        dispatchInfo.originalRanks.resize(dispatchInfo.originalRanks.size() / copiesPerResult);
+    }
 
     return nodeHelper->calculateVectorBandwidth(results, dispatchInfo.originalRanks);
 }
@@ -698,8 +759,13 @@ void MemcpyOperation::recordCoefficientOfVariation(double cv) {
     }
 }
 
-std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
-    std::vector<PerformanceStatistic> bandwidthStats(info.srcBuffers.size());
+std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size_t copiesPerResult) {
+    ASSERT(copiesPerResult > 0);
+    ASSERT(info.srcBuffers.size() == info.dstBuffers.size());
+    ASSERT(info.srcBuffers.size() == info.contexts.size());
+    ASSERT(info.srcBuffers.size() % copiesPerResult == 0);
+
+    std::vector<PerformanceStatistic> bandwidthStats(info.srcBuffers.size() / copiesPerResult);
     bool isNdiesCeTest = memcpyInitiator->getP2PType() == P2PType::CE && sm >= 89 && !info.icnReadConfig.useSingleLinkForIcnRead;
     PerformanceStatistic totalBandwidth;
     PerformanceStatistic sumBandwidthStat;
@@ -719,25 +785,19 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
     // This loop is for sampling the testcase (which itself has a loop count)
     for (unsigned int n = 0; n < gSettings.averageLoopCount; n++) {
         nodeHelper->streamBlockerReset();
-        nodeHelper->synchronizeProcess();
 
         memcpyInitiator->memsetPattern(info);
-        // block stream, and enqueue copy
         for (int i = 0; i < info.srcBuffers.size(); i++) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
 
             // warmup
             if (isNdiesCeTest) {
-                nodeHelper->streamBlockerBlock(nullptr, info.die0streams[i], info.die1streams[i]);
-
                 MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
                                       nullptr, info.die0streams[i], info.die1streams[i],
                                       info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT,
                                       info.icnReadConfig);
                 memcpyInitiator->memcpyFunc(desc, nullptr);
             } else {
-                nodeHelper->streamBlockerBlock(info.mainstreams[i], nullptr, nullptr);
-
                 MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
                                       info.mainstreams[i], nullptr, nullptr,
                                       info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT,
@@ -746,10 +806,33 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             }
         }
 
+        for (int i = 0; i < info.srcBuffers.size(); i++) {
+            HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+            info.sync(i);
+        }
+        nodeHelper->synchronizeProcess();
+
+        if (!gSettings.skipVerification) {
+            memcpyInitiator->resetDstPattern(info);
+            nodeHelper->synchronizeProcess();
+        }
+
+        for (int i = 0; i < info.srcBuffers.size(); i++) {
+            HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+            if (isNdiesCeTest) {
+                nodeHelper->streamBlockerBlock(nullptr, info.die0streams[i], info.die1streams[i]);
+            } else {
+                nodeHelper->streamBlockerBlock(info.mainstreams[i], nullptr, nullptr);
+            }
+        }
+
         if (info.srcBuffers.size() > 0) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
             if (isNdiesCeTest) {
                 HG_ASSERT(hgEventRecord(totalStart, info.die0streams[0]));
+                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
+                    HG_ASSERT(hgStreamWaitEvent(info.die1streams[0], totalStart, 0));
+                }
             } else {
                 HG_ASSERT(hgEventRecord(totalStart, info.mainstreams[0]));
             }
@@ -758,7 +841,10 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         for (int i = 0; i < info.srcBuffers.size(); i++) {
             // ensure that all copies are launched at the same time
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-            if (i > 0) info.waitStart(i, 0);
+            if (i > 0) {
+                int groupStart = static_cast<int>(i - i % copiesPerResult);
+                info.waitStart(i, i == groupStart ? 0 : groupStart);
+            }
             info.recordStart(i);
         }
 
@@ -783,7 +869,12 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
                 info.adjustedCopySizes[i] = memcpyInitiator->memcpyFunc(desc, &info);
             }
 
-            info.recordStop(i);
+            int groupStart = static_cast<int>(i - i % copiesPerResult);
+            if (i != groupStart) {
+                info.recordStop(i);
+                info.waitStop(groupStart, i);
+            }
+            if ((i + 1) % copiesPerResult == 0) info.recordStop(groupStart);
             if (bandwidthValue == BandwidthValue::TOTAL_BW && i != 0) {
                 // make stream0 wait on the all the others so we can measure total completion time
                 info.waitStop(0, i);
@@ -794,6 +885,11 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         if (info.srcBuffers.size() > 0) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
             if (isNdiesCeTest) {
+                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
+                    for (int i = 0; i < info.srcBuffers.size(); i++) {
+                        HG_ASSERT(hgStreamWaitEvent(info.die0streams[0], info.die1StopFlags[i], 0));
+                    }
+                }
                 HG_ASSERT(hgEventRecord(totalEnd, info.die0streams[0]));
             } else {
                 HG_ASSERT(hgEventRecord(totalEnd, info.mainstreams[0]));
@@ -821,7 +917,13 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         double sampleSumBandwidth = 0.0;
         for (int i = 0; i < bandwidthStats.size(); i++) {
             double bandwidth;
-            info.elapsedTime(i, &bandwidth, loopCount);
+            int buffIdx = static_cast<int>(i * copiesPerResult);
+            info.elapsedTime(buffIdx, &bandwidth, loopCount);
+            if (copiesPerResult > 1) {
+                size_t copySize = 0;
+                for (size_t j = 0; j < copiesPerResult; j++) copySize += info.adjustedCopySizes[buffIdx + j];
+                bandwidth *= static_cast<double>(copySize) / info.adjustedCopySizes[buffIdx];
+            }
 
             bandwidth = memcpyInitiator->getAdjustedBandwidth(bandwidth);
             bandwidthStats[i](bandwidth);
@@ -829,7 +931,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
 
             if (bandwidthValue == BandwidthValue::SUM_BW || bandwidthValue == BandwidthValue::TOTAL_BW || i == 0) {
                 // Verbose print only the values that are used for the final output
-                VERBOSE << "\tSample " << n << ": " << info.srcBuffers[i]->getBufferString() << " -> " << info.dstBuffers[i]->getBufferString() << ": " <<
+                VERBOSE << "\tSample " << n << ": " << info.srcBuffers[buffIdx]->getBufferString() << " -> " << info.dstBuffers[buffIdx]->getBufferString() << ": " <<
                     std::fixed << std::setprecision(2) << (double)bandwidth * 1e-9 << " GB/s\n";
             }
         }
@@ -1019,6 +1121,11 @@ void MemcpyInitiatorTMA::memsetPattern(MemcpyDispatchInfo &info) const {
     smInitiator.memsetPattern(info);
 }
 
+void MemcpyInitiatorTMA::resetDstPattern(MemcpyDispatchInfo &info) const {
+    MemcpyInitiatorSM smInitiator;
+    smInitiator.resetDstPattern(info);
+}
+
 void MemcpyInitiatorTMA::memcmpPattern(MemcpyDispatchInfo &info) const {
     MemcpyInitiatorSM smInitiator;
     smInitiator.memcmpPattern(info);
@@ -1134,6 +1241,10 @@ void MemcpyInitiatorSMWriteOnly::memsetPattern(MemcpyDispatchInfo& info) const {
                                  bufferSize / sizeof(unsigned int), info.mainstreams[i]));
         HG_ASSERT(info.nodeHelper->streamSynchronizeWrapper(info.mainstreams[i]));
     }
+}
+
+void MemcpyInitiatorSMWriteOnly::resetDstPattern(MemcpyDispatchInfo& info) const {
+    memsetPattern(info);
 }
 
 void MemcpyInitiatorSMWriteOnly::memcmpPattern(MemcpyDispatchInfo& info) const {

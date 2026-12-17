@@ -83,6 +83,7 @@ class DeviceBufferVm : public MemcpyBuffer {
     HGcontext primaryCtx{};
     HGmemGenericAllocationHandle handle;
     HGmemGenericAllocationHandle gidHandle;
+    size_t allocationSize;
 
    //  DeviceVmAllocationKind kind{DeviceVmAllocationKind::Data};
  public:
@@ -144,12 +145,14 @@ class MemcpyDispatchInfo {
     std::vector<const MemcpyBuffer*> srcBuffers;
     std::vector<const MemcpyBuffer*> dstBuffers;
     std::vector<int> originalRanks;
+    std::vector<size_t> verifyChunkIndices;
     std::vector<size_t> adjustedCopySizes;
     std::vector<HGdeviceptr> verificationBuffers;
     std::vector<size_t> verificationSizes;
     std::shared_ptr<NodeHelper> nodeHelper;
     MemcpyDispatchInfo(P2PType p2pType, bool isSingleDie, std::vector<HGcontext> contexts, std::vector<const MemcpyBuffer*> srcBuffers,
-                       std::vector<const MemcpyBuffer*> dstBuffers, std::vector<int> originalRanks = {}, const IcnReadConfig& icnReadConfig = {});
+                       std::vector<const MemcpyBuffer*> dstBuffers, std::vector<int> originalRanks = {},
+                       std::vector<size_t> verifyChunkIndices = {}, const IcnReadConfig& icnReadConfig = {});
 
     void initInfo(const std::shared_ptr<MemcpyInitiator>& memcpyInitiator);
     void freeInfo(const std::shared_ptr<MemcpyInitiator>& memcpyInitiator);
@@ -214,6 +217,8 @@ class MemcpyInitiator {
     virtual size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk) = 0;
     // Fill buffer with a pattern
     virtual void memsetPattern(MemcpyDispatchInfo &info) const = 0;
+    // Restore destination verification marker after warmup
+    virtual void resetDstPattern(MemcpyDispatchInfo &info) const {}
     // Compare buffer with a pattern
     virtual void memcmpPattern(MemcpyDispatchInfo &info) const = 0;
     // Adjust the bandwidth before final reporting
@@ -234,6 +239,8 @@ class MemcpyInitiatorSM : public MemcpyInitiator {
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
+    // Restore destination verification marker after warmup
+    void resetDstPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     // Adjust the bandwidth before final reporting
@@ -247,6 +254,8 @@ class MemcpyInitiatorSMReadOnly : public MemcpyInitiatorSM {
     size_t memcpyFunc(MemcpyDescriptor& desc, MemcpyDispatchInfo* info = nullptr) override;
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo& info) const override;
+    // Read-only test does not write to destination buffers
+    void resetDstPattern(MemcpyDispatchInfo& info) const override {}
     // Compare timed-read checksums with the expected pattern
     void memcmpPattern(MemcpyDispatchInfo& info) const override;
 };
@@ -258,6 +267,8 @@ class MemcpyInitiatorSMWriteOnly : public MemcpyInitiatorSM {
     size_t memcpyFunc(MemcpyDescriptor& desc, MemcpyDispatchInfo* info = nullptr) override;
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo& info) const override;
+    // Restore destination verification marker after warmup
+    void resetDstPattern(MemcpyDispatchInfo& info) const override;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo& info) const override;
 };
@@ -271,6 +282,8 @@ class MemcpyInitiatorCE : public MemcpyInitiator  {
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
+    // Restore destination verification marker after warmup
+    void resetDstPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     // Adjust the bandwidth before final reporting
@@ -286,6 +299,8 @@ class MemcpyInitiatorMulticastWrite : public MemcpyInitiator {
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
+    // Restore destination verification marker after warmup
+    void resetDstPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     // Adjust the bandwidth before final reporting
@@ -301,6 +316,8 @@ class MemcpyInitiatorSMSplitWarp : public MemcpyInitiatorSM {
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
+    // Restore destination verification marker after warmup
+    void resetDstPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     // Adjust the bandwidth before final reporting
@@ -314,6 +331,7 @@ class MemcpyInitiatorTMA : public MemcpyInitiator {
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr) override;
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk) override;
     void memsetPattern(MemcpyDispatchInfo &info) const override;
+    void resetDstPattern(MemcpyDispatchInfo &info) const override;
     void memcmpPattern(MemcpyDispatchInfo &info) const override;
     double getAdjustedBandwidth(double bandwidth) override;
 };
@@ -361,8 +379,8 @@ class MemcpyOperation : public MemoryOperation {
     // Lists of paired nodes will be executed simultaneously
     // context of srcBuffers is preferred (if not host) unless otherwise specified
     P2PType getP2PType() const { return memcpyInitiator->getP2PType(); }
-    std::vector<double> doMemcpyCore(MemcpyDispatchInfo &info);
-    std::vector<double> doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers);
+    std::vector<double> doMemcpyCore(MemcpyDispatchInfo &info, size_t copiesPerResult = 1);
+    std::vector<double> doMemcpyVector(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers, size_t copiesPerResult = 1);
     double doMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers);
     double doMemcpy(const MemcpyBuffer &srcBuffer, const MemcpyBuffer &dstBuffer);
 };

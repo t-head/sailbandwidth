@@ -94,6 +94,16 @@ typedef struct IcnReadConfig {
    int vpipeIdForDie1 = -1;
 } IcnReadConfig;
 
+struct ReadCeUtilizationPlan {
+    int splitCount = 1;
+    bool useSingleLinkForIcnRead = false;
+};
+
+IcnReadConfig getReadCeConfig();
+bool isReadCeSplitEnabled(bool isMultinode = false, bool isAggregate = false);
+int getReadCeSplitCount(bool isMultinode, const std::vector<int>& remoteTypes, const std::vector<int>& endpointIds, const char* endpointName, bool isAggregate = false);
+std::vector<unsigned long long> splitReadSize(unsigned long long size, int splitCount);
+
 // vpipe id class
 class EitTableProvider {
  public:
@@ -114,7 +124,8 @@ class EitTableProvider {
 
 int getDeviceCompCap(int hggcDev = -1);
 void setCUMask(int dev, const void* func);
-bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, bool isMultiTest);
+bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, bool isMultiTest,
+                   const ReadCeUtilizationPlan &readCePlan = {});
 
 sailbandwidthIcnRemoteType detectIcnRemoteType(unsigned int deviceIndex);
 

@@ -90,6 +90,7 @@ class Output {
     virtual void displayUtilizationRatioMatrix(const PeerValueMatrix<double> &bandwidthValues,
                                                bool isMultiTest,
                                                const std::string &prefix,
+                                               const ReadCeUtilizationPlan &readCePlan = {},
                                                const std::string &suffix=" bandwidth utilization ratio matrix (%)");
 
     virtual void addVersionInfo();
