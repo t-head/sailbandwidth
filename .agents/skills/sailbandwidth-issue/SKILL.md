@@ -59,11 +59,19 @@ A `Task` issue also states:
 
 ## Create the issue
 
-Create the issue on GitHub under Issues and choose the Feature, Bug, or Task form under `.github/ISSUE_TEMPLATE/`; the form sets the type and prompts for the fields above. The non-interactive command below creates the body directly and does not set the type, so set the type on the created issue afterward, or run `gh issue create` with no arguments to pick a template interactively:
+Choose the template by the issue's purpose; do not default to `Task`.
+
+1. Read the matching template under `.github/ISSUE_TEMPLATE/`, use its field labels as body headings, and follow its prompts and required fields. Keep optional fields optional; ask for missing required information instead of inventing it.
+2. When using CLI/API tools, format the body from the template, preserve its top-level `title` prefix, and explicitly set the issue type to its top-level `type` value. Copying the body alone does not apply template metadata.
+3. After authorized creation, read back the title, body, type, and assignee from GitHub. Verify the template prefix, required fields, selected type, and author assignment. Correct omissions within the authorized scope; if permissions prevent a correction, report the limitation instead of claiming completion.
+
+Check `gh issue create --help` for `--type` support. The example below uses the Task template:
 
 ```bash
-gh issue create --title "<summary>" --body-file issue.md --assignee "@me"
+gh issue create --repo t-head/sailbandwidth --title "[Task]: <summary>" --body-file issue.md --type Task --assignee "@me"
 ```
+
+If the CLI does not support `--type`, set the type through the GitHub API or UI after creation.
 
 Every issue is assigned at creation to the author, the person on whose behalf the agent acts; assigning a different person is an explicit, manual adjustment. When the creating account cannot assign, leave the issue unassigned and report that a maintainer needs to assign it.
 
@@ -71,6 +79,7 @@ Record the issue number and reference it in the pull request description as `Clo
 
 ## Before opening the pull request
 
+- The title prefix, body fields, and issue type match the selected form.
 - The issue states the requirement or problem and the background.
 - A `Feature` or `Task` issue states the acceptance criteria; a small `Task` may use `None`.
 - A `Bug` issue states the version and attaches the original log.
