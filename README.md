@@ -240,6 +240,7 @@ The following environment variables assist link fault diagnosis:
 | `SAILBW_VERIFY=<srcId>,<dstId>[;<srcId>,<dstId>...]` | Inject post-copy faults on matching directions, e.g. `'0,1;2,3'`. Use device IDs locally or MPI ranks with `mpirun -x SAILBW_VERIFY`. One trailing `;` is allowed. Malformed lists fail at startup. |
 | `SAILBW_DUMP_PATH=<dir>` | Directory for the human-readable dump of mismatching values. The dump is written on every verification failure whether or not this is set; it defaults to the current directory. Each rank writes to its own node, so point this at a shared directory to collect all dumps. |
 | `SAILBW_DUMP_SIZE=<N\|ALL>` | Number of bad values to dump (default 100; `ALL` dumps every mismatch). |
+| `SAILBW_DEBUG=INFO` | In text output, enable D2D utilization-ratio and threshold diagnostics, case separators, and per-case/global pass/fail counts. Threshold failures do not change the exit status. JSON and perf output remain unchanged. |
 
 ```
 SAILBW_DUMP_PATH=/tmp SAILBW_DUMP_SIZE=ALL SAILBW_VERIFY=0,1 \

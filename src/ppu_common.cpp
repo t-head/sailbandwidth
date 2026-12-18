@@ -180,7 +180,7 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
             int activeLinkNum = 0;
             for (int curLink = 0; curLink < maxIcnLinks; curLink++) {
                 hgmlEnableState_t isActive;
-                hgmlDeviceGetIcnLinkState(srcHandle, curLink, &isActive);
+                if (hgmlDeviceGetIcnLinkState(srcHandle, curLink, &isActive) != HGML_SUCCESS) return false;
                 if (isActive == HGML_FEATURE_ENABLED) activeLinkNum++;
             }
             minPath = activeLinkNum > 0 ? activeLinkNum : nDies;
@@ -205,6 +205,7 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
 
     *icnTotalBW = minPath * icnSpeed;
     if (key.find("bidirectional") != std::string::npos) *icnTotalBW *= 2;
+    if (*icnTotalBW <= 0) return false;
 
     return true;
 }
