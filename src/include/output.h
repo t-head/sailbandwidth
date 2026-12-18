@@ -106,6 +106,12 @@ class Output {
     virtual void listTestcases(const std::vector<Testcase*> &testcases);
 
     virtual ~Output() {};
+
+ private:
+    int utilizationPassCount = 0;
+    int utilizationFailureCount = 0;
+    int utilizationUncheckedCount = 0;
+    bool hasUtilizationThresholdResults = false;
 };
 
 extern Output *output;

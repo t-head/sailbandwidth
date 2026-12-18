@@ -455,6 +455,9 @@ int main(int argc, char **argv) {
         }
     };
     setOutputFormat(initialFormat);
+    const char *debugLevel = getenv("SAILBW_DEBUG");
+    gSettings.checkUtilizationThreshold = debugLevel && std::string(debugLevel) == "INFO";
+
     std::vector<Testcase*> testcases = createNodeTestcases();
     std::vector<std::string> testcasesToRun;
     std::vector<std::string> testcasePrefixes;
@@ -578,6 +581,15 @@ int main(int argc, char **argv) {
         }
         gSettings.outputFormat = "json";
     }
+
+#ifdef MULTINODE
+    int debugEnabled = gSettings.checkUtilizationThreshold ? 1 : 0;
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &debugEnabled, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+    gSettings.checkUtilizationThreshold = debugEnabled != 0;
+#endif
+    gSettings.checkUtilizationThreshold = gSettings.checkUtilizationThreshold && gSettings.outputFormat == "text";
+    gSettings.displayUR = gSettings.displayUR || gSettings.checkUtilizationThreshold;
+
     if (program.get<bool>("--version")) {
         output->addSdkVersion(getHggcSdkVersion());
         output->print();
@@ -898,7 +910,20 @@ int main(int argc, char **argv) {
     if (testcasesToRun.empty()) {
         for (auto *testcase : testcases) testcasesToRun.push_back(testcase->testKey());
     }
+    // Suppress the separator before the first testcase.
+    bool firstTestcase = true;
     for (const auto &id : testcasesToRun) {
+        if (gSettings.checkUtilizationThreshold && !firstTestcase) {
+            int matrixColumns = deviceCount;
+            try {
+                Testcase *test = findTestcase(testcases, id);
+                if (!isSingleNodeTestcase(test)) matrixColumns = worldSize;
+            } catch (const std::string &) {
+                // Keep the single-node width when the selector is invalid.
+            }
+            OUTPUT << std::string(2 + 10 * matrixColumns, '-') << std::endl;
+        }
+        firstTestcase = false;
         if (stopRemainingTestcases) {
             if (shouldOutput) {
                 std::string name = id;

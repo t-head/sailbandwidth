@@ -87,6 +87,7 @@ struct TestSettings {
     // D2D testcase extensions
     bool testLocalCopy = false;
     bool displayUR = false;
+    bool checkUtilizationThreshold = false;
 };
 
 extern TestSettings gSettings;

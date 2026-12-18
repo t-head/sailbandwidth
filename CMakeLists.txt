@@ -62,6 +62,7 @@ set(src
     src/multinode_memcpy.cpp
     src/multinode_testcases.cpp
     src/environment.cpp
+    src/utilization_threshold.cpp
     src/hggc_version_check.cpp
     src/output.cpp
     src/json_output.cpp

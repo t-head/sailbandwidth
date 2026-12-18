@@ -22,6 +22,10 @@
 #include "common.h"
 #include "error_handling.h"
 
+#ifdef MULTINODE
+#include <mpi.h>
+#endif
+
 template <class T> struct PeerValueMatrix {
     std::vector<std::optional <T>> m_matrix;
     int m_rows, m_columns;
@@ -205,24 +209,47 @@ inline int getDeviceIndexByUuid(const std::string& uuid, int deviceCount) {
     return -1;
 }
 
-inline bool computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueMatrix<double> &bandwidthURValues,
-                      bool isMultiTest, const ReadCeUtilizationPlan &readCePlan = {})
+// Count only measured transports whose capacity could not be determined.
+inline int computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueMatrix<double> &bandwidthURValues,
+                     bool isMultiTest, const ReadCeUtilizationPlan &readCePlan = {})
 {
+#ifdef MULTINODE
+    std::vector<int> rankTotalBW;
+    const bool isBidirectional = bandwidthValues.key.find("bidirectional") != std::string::npos;
+    if (isMultiTest) {
+        int localTotalBW = 0;
+        if (!getIcnTotalBW(localDevice, localDevice, bandwidthValues.key, &localTotalBW, true, readCePlan)) {
+            localTotalBW = 0;
+        }
+        rankTotalBW.resize(worldSize);
+        ASSERT(MPI_Allgather(&localTotalBW, 1, MPI_INT, rankTotalBW.data(), 1, MPI_INT,
+                             MPI_COMM_WORLD) == MPI_SUCCESS);
+    }
+#endif
+    int unchecked = 0;
     for (int r = 0; r < bandwidthURValues.m_rows; ++r) {
         for (int c = 0; c < bandwidthURValues.m_columns; ++c) {
-            if (r == c) continue;
+            const auto &bw = bandwidthValues.value(r, c);
+            if (r == c || !bw) continue;
 
-            const auto& bw = bandwidthValues.value(r, c);
-            // Pairs skipped by --targetNumPairs sampling stay N/A
-            if (!bw) continue;
-
-            int icnTotalBW = 1;
-            if (!getIcnTotalBW(r, c, bandwidthValues.key, &icnTotalBW, isMultiTest, readCePlan)) return false;
-
-            bandwidthURValues.value(r, c) = (*bw / (double)icnTotalBW) * 100.0;
+            int totalBW = 0;
+#ifdef MULTINODE
+            if (isMultiTest) {
+                // A bidirectional pair is bounded by its slower endpoint.
+                totalBW = isBidirectional ? std::min(rankTotalBW[r], rankTotalBW[c]) : rankTotalBW[r];
+            } else
+#endif
+            if (!getIcnTotalBW(r, c, bandwidthValues.key, &totalBW, false, readCePlan)) {
+                totalBW = 0;
+            }
+            if (totalBW <= 0) {
+                ++unchecked;
+                continue;
+            }
+            bandwidthURValues.value(r, c) = (*bw / totalBW) * 100.0;
         }
     }
-    return true;
+    return unchecked;
 }
 
 #endif  // INLINE_COMMON_H_
