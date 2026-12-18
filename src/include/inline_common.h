@@ -22,6 +22,10 @@
 #include "common.h"
 #include "error_handling.h"
 
+#ifdef MULTINODE
+#include <mpi.h>
+#endif
+
 template <class T> struct PeerValueMatrix {
     std::vector<std::optional <T>> m_matrix;
     int m_rows, m_columns;
@@ -208,6 +212,35 @@ inline int getDeviceIndexByUuid(const std::string& uuid, int deviceCount) {
 inline bool computeUR(const PeerValueMatrix<double> &bandwidthValues, PeerValueMatrix<double> &bandwidthURValues,
                       bool isMultiTest, const ReadCeUtilizationPlan &readCePlan = {})
 {
+#ifdef MULTINODE
+    if (isMultiTest) {
+        int localTotalBW = 0;
+        const int localSuccess = getIcnTotalBW(localDevice, localDevice, bandwidthValues.key,
+                                               &localTotalBW, true, readCePlan) && localTotalBW > 0 ? 1 : 0;
+        std::vector<int> rankTotalBW(worldSize);
+        ASSERT(MPI_Allgather(&localTotalBW, 1, MPI_INT, rankTotalBW.data(), 1, MPI_INT,
+                             MPI_COMM_WORLD) == MPI_SUCCESS);
+        int globalSuccess = 0;
+        ASSERT(MPI_Allreduce(&localSuccess, &globalSuccess, 1, MPI_INT, MPI_MIN,
+                             MPI_COMM_WORLD) == MPI_SUCCESS);
+        if (!globalSuccess) return false;
+
+        const bool isBidirectional = bandwidthValues.key.find("bidirectional") != std::string::npos;
+        for (int r = 0; r < bandwidthURValues.m_rows; ++r) {
+            for (int c = 0; c < bandwidthURValues.m_columns; ++c) {
+                if (r == c) continue;
+                const auto &bw = bandwidthValues.value(r, c);
+                if (!bw) continue;
+
+                // A bidirectional pair is bounded by its slower endpoint.
+                const double totalBW = isBidirectional
+                    ? std::min(rankTotalBW[r], rankTotalBW[c]) : rankTotalBW[r];
+                bandwidthURValues.value(r, c) = (*bw / totalBW) * 100.0;
+            }
+        }
+        return true;
+    }
+#endif
     for (int r = 0; r < bandwidthURValues.m_rows; ++r) {
         for (int c = 0; c < bandwidthURValues.m_columns; ++c) {
             if (r == c) continue;
