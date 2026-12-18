@@ -40,6 +40,7 @@ extern const std::string SBW_USE_MEAN;
 extern const std::string SBW_PASSED;
 extern const std::string SBW_RUNNING;
 extern const std::string SBW_WAIVED;
+extern const std::string SBW_SKIPPED;
 extern const std::string SBW_NOT_FOUND;
 extern const std::string SBW_ERROR_STATUS;
 
@@ -82,6 +83,7 @@ class Output {
     virtual void recordErrorCurrentTest(const std::string &errorPart1, const std::string &errorPart2);
 
     virtual void recordWarning(const std::string &warning);
+    virtual void recordPhaseDiagnostics(const std::string &message);
 
     virtual void addHggcAndDriverInfo(int hggcDriverApiVersion, const std::string &hgmlDriverVersion, const std::string &sdkVersion);
 

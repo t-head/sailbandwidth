@@ -21,10 +21,6 @@
 #include "verify_utils.h"
 #include "kernels.cuh"
 // #include "vector_types.h"
-#ifdef MULTINODE
-#include <mpi.h>
-#include "multinode_memcpy.h"
-#endif
 #define WARMUP_COUNT 4
 #include <cassert>
 #include <sys/mman.h>
@@ -507,6 +503,9 @@ void MemcpyDispatchInfo::initInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
         die1StopFlags.resize(buffSize);
 
         bool isRead = (contexts[0] == dstBuffers[0]->getPrimaryCtx());
+#ifdef MULTINODE
+        if (!allSrcBuffers.empty()) isRead = isPeerRead;
+#endif
 
         for (int i = 0; i < buffSize; i++) {
             HG_ASSERT(hgCtxSetCurrent(contexts[i]));
@@ -587,13 +586,15 @@ void MemcpyDispatchInfo::freeInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
 }
 
 void MemcpyDispatchInfo::sync(int buffIdx) {
+    const auto *pairHandler = nodeHelper ? nodeHelper->getPairSampleHandler() : nullptr;
+    const bool isConcurrent = pairHandler && pairHandler->isConcurrent();
     if (p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead) {
-        HG_ASSERT(hgStreamSynchronize(die0streams[buffIdx]));
+        HG_ASSERT(isConcurrent ? nodeHelper->streamSynchronizeWrapper(die0streams[buffIdx]) : hgStreamSynchronize(die0streams[buffIdx]));
         if (!isSingleDie) {
-            HG_ASSERT(hgStreamSynchronize(die1streams[buffIdx]));
+            HG_ASSERT(isConcurrent ? nodeHelper->streamSynchronizeWrapper(die1streams[buffIdx]) : hgStreamSynchronize(die1streams[buffIdx]));
         }
     } else {
-        HG_ASSERT(hgStreamSynchronize(mainstreams[buffIdx]));
+        HG_ASSERT(isConcurrent ? nodeHelper->streamSynchronizeWrapper(mainstreams[buffIdx]) : hgStreamSynchronize(mainstreams[buffIdx]));
     }
 }
 
@@ -642,19 +643,31 @@ void MemcpyDispatchInfo::waitStop(int buffIdx, int waitIdx) {
 }
 
 void MemcpyDispatchInfo::elapsedTime(int buffIdx, double *bandwidth, unsigned long long loopCount) {
-    float mainTimeMs = 0.0f;
-    if (p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead) {
-        float die0TimeMs = 0.0f, die1TimeMs = 0.0f;
-        HG_ASSERT(hgEventElapsedTime(&die0TimeMs, die0StartFlags[buffIdx], die0StopFlags[buffIdx]));
-        if (!isSingleDie) {
-            HG_ASSERT(hgEventElapsedTime(&die1TimeMs, die1StartFlags[buffIdx], die1StopFlags[buffIdx]));
-        }
-        mainTimeMs = die0TimeMs > die1TimeMs ? die0TimeMs : die1TimeMs;
-    } else {
-        HG_ASSERT(hgEventElapsedTime(&mainTimeMs, mainStartFlags[buffIdx], mainStopFlags[buffIdx]));
+    const bool useDieEvents = p2pType == P2PType::CE && sm >= 89 && !icnReadConfig.useSingleLinkForIcnRead;
+    const bool measureDie1 = useDieEvents && !isSingleDie;
+    const auto &startFlags = useDieEvents ? die0StartFlags : mainStartFlags;
+    const auto &stopFlags = useDieEvents ? die0StopFlags : mainStopFlags;
+    float firstTimeMs = 0.0f, die1TimeMs = 0.0f;
+    HG_ASSERT(hgEventElapsedTime(&firstTimeMs, startFlags[buffIdx], stopFlags[buffIdx]));
+    if (measureDie1) {
+        HG_ASSERT(hgEventElapsedTime(&die1TimeMs, die1StartFlags[buffIdx], die1StopFlags[buffIdx]));
     }
-    ASSERT(mainTimeMs > 0.0f);
-    *bandwidth = (adjustedCopySizes[buffIdx] * loopCount * 1000ull) / mainTimeMs;
+
+    const bool valid = std::isfinite(firstTimeMs) && firstTimeMs > 0.0f &&
+                       (!measureDie1 || (std::isfinite(die1TimeMs) && die1TimeMs > 0.0f));
+    if (!valid) {
+        auto *pairHandler = nodeHelper ? nodeHelper->getPairSampleHandler() : nullptr;
+        ASSERT(pairHandler != nullptr && "invalid copy event duration");
+        std::ostringstream report;
+        report << srcBuffers[buffIdx]->getBufferString() << " -> " << dstBuffers[buffIdx]->getBufferString()
+               << ", executor=" << worldRank << (useDieEvents ? ", die0_ms=" : ", main_ms=") << firstTimeMs;
+        if (measureDie1) report << ", die1_ms=" << die1TimeMs;
+        pairHandler->recordInvalidEventTiming(report.str());
+        *bandwidth = 0;
+        return;
+    }
+    const float elapsedMs = measureDie1 ? std::max(firstTimeMs, die1TimeMs) : firstTimeMs;
+    *bandwidth = (static_cast<double>(adjustedCopySizes[buffIdx]) * loopCount * 1000.0) / elapsedMs;
 }
 
 NodeHelperSingle::NodeHelperSingle() {
@@ -766,13 +779,14 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
     ASSERT(info.srcBuffers.size() % copiesPerResult == 0);
 
     std::vector<PerformanceStatistic> bandwidthStats(info.srcBuffers.size() / copiesPerResult);
-    bool isNdiesCeTest = memcpyInitiator->getP2PType() == P2PType::CE && sm >= 89 && !info.icnReadConfig.useSingleLinkForIcnRead;
+    const bool usesCeDieStreams = memcpyInitiator->getP2PType() == P2PType::CE && sm >= 89 && !info.icnReadConfig.useSingleLinkForIcnRead;
     PerformanceStatistic totalBandwidth;
     PerformanceStatistic sumBandwidthStat;
     HGevent totalStart;
     HGevent totalEnd;
 
     info.loopCount = loopCount;
+    info.copiesPerResult = copiesPerResult;
     info.initInfo(memcpyInitiator);
     info.nodeHelper = nodeHelper;
     if (info.contexts.size() > 0) {
@@ -782,55 +796,81 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
     HG_ASSERT(hgEventCreate(&totalStart, HG_EVENT_DEFAULT));
     HG_ASSERT(hgEventCreate(&totalEnd, HG_EVENT_DEFAULT));
 
+    auto *pairHandler = nodeHelper->getPairSampleHandler();
+    const bool verifyPairWarmup = pairHandler && !gSettings.skipVerification;
+    const bool usesTotalBandwidth = bandwidthValue == BandwidthValue::TOTAL_BW ||
+                                    bandwidthValue == BandwidthValue::PAIR_TOTAL_BW;
+    if (bandwidthValue == BandwidthValue::PAIR_TOTAL_BW) {
+        ASSERT(pairHandler != nullptr);
+        ASSERT(info.srcBuffers.empty() || info.srcBuffers.size() == copiesPerResult);
+    }
+    std::string pairSampleError;
     // This loop is for sampling the testcase (which itself has a loop count)
-    for (unsigned int n = 0; n < gSettings.averageLoopCount; n++) {
-        nodeHelper->streamBlockerReset();
-
-        memcpyInitiator->memsetPattern(info);
-        for (int i = 0; i < info.srcBuffers.size(); i++) {
-            HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-
-            // warmup
-            if (isNdiesCeTest) {
-                MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
-                                      nullptr, info.die0streams[i], info.die1streams[i],
-                                      info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT,
-                                      info.icnReadConfig);
-                memcpyInitiator->memcpyFunc(desc, nullptr);
-            } else {
-                MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
-                                      info.mainstreams[i], nullptr, nullptr,
-                                      info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT,
-                                      info.icnReadConfig);
-                memcpyInitiator->memcpyFunc(desc, nullptr);
+    for (unsigned int sampleIndex = 0; sampleIndex < gSettings.averageLoopCount; sampleIndex++) {
+        if (pairHandler != nullptr) {
+            pairSampleError = pairHandler->preparePairSample(info, sampleIndex + 1);
+            if (!pairSampleError.empty()) {
+                break;
             }
+        } else {
+            nodeHelper->streamBlockerReset();
+            memcpyInitiator->memsetPattern(info);
         }
-
-        for (int i = 0; i < info.srcBuffers.size(); i++) {
+        auto enqueueCopyStartWait = [&](size_t i) {
+            if (usesCeDieStreams) nodeHelper->streamBlockerBlock(nullptr, info.die0streams[i], info.die1streams[i]);
+            else nodeHelper->streamBlockerBlock(info.mainstreams[i], nullptr, nullptr);
+        };
+        for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-            info.sync(i);
+            MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
+                                  usesCeDieStreams ? nullptr : info.mainstreams[i],
+                                  usesCeDieStreams ? info.die0streams[i] : nullptr,
+                                  usesCeDieStreams ? info.die1streams[i] : nullptr,
+                                  info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT, info.icnReadConfig);
+            const size_t warmupBytes = memcpyInitiator->memcpyFunc(desc, nullptr);
+            if (pairHandler) ASSERT(warmupBytes == info.adjustedCopySizes[i]);
         }
-        nodeHelper->synchronizeProcess();
 
-        if (!gSettings.skipVerification) {
-            memcpyInitiator->resetDstPattern(info);
-            nodeHelper->synchronizeProcess();
-        }
-
-        for (int i = 0; i < info.srcBuffers.size(); i++) {
-            HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-            if (isNdiesCeTest) {
-                nodeHelper->streamBlockerBlock(nullptr, info.die0streams[i], info.die1streams[i]);
+        // A warmup already writes the expected payload. Verify it and restore the
+        // destination marker on its owner before queuing the timed work.
+        if (pairHandler) {
+            if (verifyPairWarmup) {
+                pairSampleError = pairHandler->verifyWarmupAndResetDestinations(info);
+                if (!pairSampleError.empty()) break;
             } else {
-                nodeHelper->streamBlockerBlock(info.mainstreams[i], nullptr, nullptr);
+                for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
+                    HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+                    info.sync(i);
+                }
+                nodeHelper->synchronizeProcess();
+            }
+            for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
+                HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+                enqueueCopyStartWait(i);
+            }
+        } else {
+            for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
+                HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+                info.sync(i);
+            }
+            nodeHelper->synchronizeProcess();
+
+            if (!gSettings.skipVerification) {
+                memcpyInitiator->resetDstPattern(info);
+                nodeHelper->synchronizeProcess();
+            }
+
+            for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
+                HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
+                enqueueCopyStartWait(i);
             }
         }
 
         if (info.srcBuffers.size() > 0) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
-            if (isNdiesCeTest) {
+            if (usesCeDieStreams) {
                 HG_ASSERT(hgEventRecord(totalStart, info.die0streams[0]));
-                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
+                if (usesTotalBandwidth && !info.isSingleDie) {
                     HG_ASSERT(hgStreamWaitEvent(info.die1streams[0], totalStart, 0));
                 }
             } else {
@@ -852,7 +892,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
             size_t copySize = info.srcBuffers[i]->getBufferSize();
 
-            if (isNdiesCeTest) {
+            if (usesCeDieStreams) {
                 MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
                                       nullptr, info.die0streams[i], info.die1streams[i],
                                       copySize, loopCount,
@@ -875,18 +915,18 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
                 info.waitStop(groupStart, i);
             }
             if ((i + 1) % copiesPerResult == 0) info.recordStop(groupStart);
-            if (bandwidthValue == BandwidthValue::TOTAL_BW && i != 0) {
+            if (usesTotalBandwidth && i != 0) {
                 // make stream0 wait on the all the others so we can measure total completion time
                 info.waitStop(0, i);
             }
         }
 
-        // record the total end - only valid if BandwidthValue::TOTAL_BW is used due to StreamWaitEvent above
+        // record the total end - only valid for total modes due to StreamWaitEvent above
         if (info.srcBuffers.size() > 0) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[0]));
-            if (isNdiesCeTest) {
-                if (bandwidthValue == BandwidthValue::TOTAL_BW && !info.isSingleDie) {
-                    for (int i = 0; i < info.srcBuffers.size(); i++) {
+            if (usesCeDieStreams) {
+                if (usesTotalBandwidth && !info.isSingleDie) {
+                    for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
                         HG_ASSERT(hgStreamWaitEvent(info.die0streams[0], info.die1StopFlags[i], 0));
                     }
                 }
@@ -903,10 +943,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
         }
         nodeHelper->synchronizeProcess();
 
-        if (!gSettings.skipVerification) {
-            memcpyInitiator->memcmpPattern(info);
-        }
-
+        if (!pairHandler && !gSettings.skipVerification) memcpyInitiator->memcmpPattern(info);
         for (int i = 0; i < info.verificationBuffers.size(); i++) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
             HG_ASSERT(hgMemFree(info.verificationBuffers[i]));
@@ -914,6 +951,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
         info.verificationBuffers.clear();
         info.verificationSizes.clear();
 
+        std::vector<double> localSampleBandwidths;
         double sampleSumBandwidth = 0.0;
         for (int i = 0; i < bandwidthStats.size(); i++) {
             double bandwidth;
@@ -928,14 +966,45 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
             bandwidth = memcpyInitiator->getAdjustedBandwidth(bandwidth);
             bandwidthStats[i](bandwidth);
             sampleSumBandwidth += (double) bandwidth;
+            if (pairHandler) {
+                if (bandwidthValue != BandwidthValue::PAIR_TOTAL_BW && gSettings.verbose && !gSettings.isPerfOutput()) {
+                    localSampleBandwidths.push_back(bandwidth);
+                }
+                continue;
+            }
 
             if (bandwidthValue == BandwidthValue::SUM_BW || bandwidthValue == BandwidthValue::TOTAL_BW || i == 0) {
                 // Verbose print only the values that are used for the final output
-                VERBOSE << "\tSample " << n << ": " << info.srcBuffers[buffIdx]->getBufferString() << " -> " << info.dstBuffers[buffIdx]->getBufferString() << ": " <<
+                VERBOSE << "\tSample " << sampleIndex << ": " << info.srcBuffers[buffIdx]->getBufferString() << " -> " << info.dstBuffers[buffIdx]->getBufferString() << ": " <<
                     std::fixed << std::setprecision(2) << (double)bandwidth * 1e-9 << " GB/s\n";
             }
         }
 
+        if (bandwidthValue == BandwidthValue::PAIR_TOTAL_BW) {
+            double bandwidth = 0;
+            if (!info.srcBuffers.empty()) {
+                float totalTimeMs = 0.0f;
+                HG_ASSERT(hgEventElapsedTime(&totalTimeMs, totalStart, totalEnd));
+                double totalSize = 0;
+                for (const size_t size : info.adjustedCopySizes) totalSize += size;
+                if (std::isfinite(totalTimeMs) && totalTimeMs > 0.0f) {
+                    bandwidth = totalSize * loopCount * 1000.0 / totalTimeMs;
+                } else {
+                    pairHandler->recordInvalidEventTiming("pair total event duration, executor=" +
+                                                          std::to_string(worldRank) +
+                                                          ", main_ms=" + std::to_string(totalTimeMs));
+                }
+            }
+            totalBandwidth(bandwidth);
+            if (!info.srcBuffers.empty() && gSettings.verbose && !gSettings.isPerfOutput()) {
+                localSampleBandwidths.push_back(bandwidth);
+            }
+        }
+
+        if (pairHandler != nullptr) {
+            pairSampleError = pairHandler->finishPairSample(info, localSampleBandwidths);
+            if (!pairSampleError.empty()) break;
+        }
         sumBandwidthStat(sampleSumBandwidth);
 
         if (bandwidthValue == BandwidthValue::TOTAL_BW) {
@@ -953,7 +1022,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
 
             double bandwidth = nodeHelper->calculateTotalBandwidth(elapsedTotalInUs, totalSize, loopCount);
             totalBandwidth(bandwidth);
-            VERBOSE << "\tSample " << n << ": Total Bandwidth : " <<
+            VERBOSE << "\tSample " << sampleIndex << ": Total Bandwidth : " <<
                 std::fixed << std::setprecision(2) << (double)bandwidth * 1e-9 << " GB/s\n";
         }
     }
@@ -964,10 +1033,12 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
 
     info.freeInfo(memcpyInitiator);
 
+    if (!pairSampleError.empty()) pairHandler->throwCoordinatedPairError(pairSampleError);
+
     if (bandwidthValue == BandwidthValue::SUM_BW) {
         recordCoefficientOfVariation(sumBandwidthStat.coefficientOfVariation());
         return {nodeHelper->calculateSumBandwidth(bandwidthStats)};
-    } else if (bandwidthValue == BandwidthValue::TOTAL_BW) {
+    } else if (bandwidthValue == BandwidthValue::TOTAL_BW || bandwidthValue == BandwidthValue::PAIR_TOTAL_BW) {
         recordCoefficientOfVariation(totalBandwidth.coefficientOfVariation());
         return {totalBandwidth.returnAppropriateMetric() * 1e-9};
     } else if (bandwidthValue == BandwidthValue::VECTOR_BW) {
@@ -1004,7 +1075,6 @@ size_t MemcpyInitiatorSM::getAdjustedCopySize(size_t srcSize, size_t dstSize, HG
             threads = numThreadPerBlock;
         }
 
-        unsigned int totalThreadCount = blocks * threads;
         // We want to calculate the exact copy sizes that will be
         // used by the copy kernels.
         if (srcSize < (smallBufferThreshold * _MiB)) {
@@ -1014,6 +1084,8 @@ size_t MemcpyInitiatorSM::getAdjustedCopySize(size_t srcSize, size_t dstSize, HG
         }
         // adjust size to elements (size is multiple of MB, so no truncation here)
         size_t sizeInElement = srcSize / sizeof(uint4);
+        const uint64_t totalThreadCount = static_cast<uint64_t>(blocks) * threads;
+        ASSERT(totalThreadCount > 0 && totalThreadCount <= UINT32_MAX);
         // this truncates the copy
         sizeInElement = totalThreadCount * (sizeInElement / totalThreadCount);
         return sizeInElement * sizeof(uint4);

@@ -16,10 +16,18 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <argparse/argparse.hpp>
+#include <cstdio>
+#include <cstdlib>
 #include <hgml.h>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#ifdef MULTINODE
+#include "multinode_memcpy.h"
+#include "multinode_pairs/pair_sample.h"
+#endif
 
 #include "environment.h"
 #include "hggc_version_check.h"
@@ -31,6 +39,7 @@
 #include "test_settings.h"
 #include "testcase.h"
 #include "sailbandwidth_version.h"
+#include "verify_utils.h"
 
 TestSettings gSettings;
 std::string ppuPairUuid0, ppuPairUuid1;
@@ -50,6 +59,9 @@ int localRank = 0;
 int worldRank = 0;
 int worldSize = 1;
 std::string currentTestcaseName;
+#ifdef MULTINODE
+std::string errorContext;
+#endif
 Output *output;
 
 std::unique_ptr<Environment> env;
@@ -198,27 +210,96 @@ std::vector<std::string> expandTestcases(std::vector<Testcase*> &testcases, std:
     return testcasesToRun;
 }
 
-void runTestcase(std::vector<Testcase*> &testcases, const std::string &testcaseID) {
+struct SmCopyTargets {
+    bool singleNode = false;
+    bool multinode = false;
+    bool localPairOnly = true;
+};
+
+// Resolve names, indices and expanded prefixes before the first test can start.
+// An automatic dimension selects automatic geometry for both dimensions.
+static SmCopyTargets findSmCopyTargets(std::vector<Testcase*> &testcases, const std::vector<std::string> &ids) {
+    if (gSettings.nBlocks == -1 || gSettings.nThreads == -1) return {};
+    if (gSettings.useNormalCopy && gSettings.bufferSizeMiB < smallBufferThreshold) return {};
+
+    SmCopyTargets targets;
+    auto include = [&](Testcase *test) {
+        if (!test->usesSmDeviceCopy()) return;
+        if (gSettings.targetNumPairs == 0 && test->supportedPairSchedule() != PairScheduleMode::None) return;
+        if (isSingleNodeTestcase(test)) {
+            targets.singleNode = true;
+            targets.localPairOnly = targets.localPairOnly && testcaseKeyUsesPpuPairSelection(test->testKey());
+        } else {
+            targets.multinode = true;
+        }
+    };
+    if (ids.empty()) {
+        for (auto *test : testcases) include(test);
+    } else {
+        for (const auto &id : ids) {
+            try {
+                include(findTestcase(testcases, id));
+            } catch (const std::string &) {
+                // runTestcase reports unknown selectors in the requested format.
+            }
+        }
+    }
+    return targets;
+}
+
+static bool validateSmCopyDeviceLimits(const SmCopyTargets &targets) {
+    if (!targets.singleNode && !targets.multinode) return true;
+    int limits[2] = {INT_MAX, INT_MAX};
+    // Single-node cases run on rank 0. Each MPI worker contributes its assigned device.
+    for (int id = 0; id < deviceCount; ++id) {
+        const bool localCopy = targets.singleNode && worldRank == 0 &&
+                               (!targets.localPairOnly || isPpuPairEndpoint(id));
+        const bool rankCopy = targets.multinode && id == localDevice;
+        if (!localCopy && !rankCopy) continue;
+        HGdevice device;
+        int threads, blocks;
+        HG_ASSERT(hgDeviceGet(&device, id));
+        HG_ASSERT(hgDeviceGetAttribute(&threads, HG_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, device));
+        HG_ASSERT(hgDeviceGetAttribute(&blocks, HG_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, device));
+        limits[0] = std::min(limits[0], threads);
+        limits[1] = std::min(limits[1], blocks);
+    }
+#ifdef MULTINODE
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, limits, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS);
+#endif
+    if (gSettings.nThreads <= limits[0] && gSettings.nBlocks <= limits[1]) return true;
+    if (shouldOutput) {
+        output->recordError("SM copies require --nThreads <= " + std::to_string(limits[0]) +
+                            " and --nBlocks <= " + std::to_string(limits[1]) + " on the selected devices");
+    }
+    return false;
+}
+
+enum class TestcaseOutcome { Complete, Failed, StopSuite };
+
+TestcaseOutcome runTestcase(std::vector<Testcase*> &testcases, const std::string &testcaseID) {
     Testcase* test{nullptr};
     try {
         test = findTestcase(testcases, testcaseID);
-    } catch (std::string &s) {
+    } catch (const std::string &s) {
         output->addTestcase(testcaseID, "ERROR", s);
-        return;
+        return TestcaseOutcome::Failed;
     }
 
     if (worldRank != 0 && isSingleNodeTestcase(test)) {
-        return;
+        return TestcaseOutcome::Complete;
     }
 
+    bool running = false;
     try {
         auto filterResult = test->filter();
         if (!filterResult) {
             output->addTestcase(test->testKey(), SBW_WAIVED, filterResult.reason);
-            return;
+            return TestcaseOutcome::Complete;
         }
 
         output->addTestcase(test->testKey(), SBW_RUNNING);
+        running = true;
         currentTestcaseName = test->testKey();
 
         // Run the testcase
@@ -229,9 +310,49 @@ void runTestcase(std::vector<Testcase*> &testcases, const std::string &testcaseI
         } else {
             test->run(gSettings.bufferSizeMiB * _MiB, gSettings.loopCount);
         }
-    } catch (std::string &s) {
-        output->setTestcaseStatusAndAddIfNeeded(test->testKey(), SBW_ERROR_STATUS, s);
+    } catch (const std::string &s) {
+        if (running) output->setTestcaseStatusAndAddIfNeeded(test->testKey(), SBW_ERROR_STATUS, s);
+        else output->addTestcase(test->testKey(), SBW_ERROR_STATUS, s);
+        return TestcaseOutcome::Failed;
+#ifdef MULTINODE
+    } catch (const CoordinatedPairError &error) {
+        if (running) output->setTestcaseStatusAndAddIfNeeded(test->testKey(), SBW_ERROR_STATUS, error.what());
+        else output->addTestcase(test->testKey(), SBW_ERROR_STATUS, error.what());
+        return TestcaseOutcome::StopSuite;
+    } catch (const std::exception &err) {
+        if (worldSize == 1) throw;
+        std::fprintf(stderr, "Unrecoverable MPI testcase exception on rank %d, testcase=%s: %s\n",
+                     worldRank, testcaseID.c_str(), err.what());
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        std::exit(1);
+#endif
     }
+    return TestcaseOutcome::Complete;
+}
+
+// Keep rank-local checks free of collectives so all ranks can report failures together.
+static std::string validateStartupEnvironment(int &hggcDriverApiVersion) {
+    const std::string error = validateVerificationSpec();
+    if (!error.empty()) return error;
+
+    std::string versionError;
+    if (!validateHggcRuntimeAndDriver(output, nullptr, &hggcDriverApiVersion, versionError)) return versionError;
+
+    const HGresult hgInitStatus = hgInit(0);
+    if (hgInitStatus == HGGC_ERROR_NO_DEVICE) {
+        return "No visible PPU devices (hgInit(0) returned HGGC_ERROR_NO_DEVICE)";
+    }
+    HG_ASSERT(hgInitStatus);
+
+    const HGresult hgDeviceGetCountStatus = hgDeviceGetCount(&deviceCount);
+    if (hgDeviceGetCountStatus == HGGC_ERROR_NO_DEVICE) {
+        return "No visible PPU devices (hgDeviceGetCount returned HGGC_ERROR_NO_DEVICE)";
+    }
+    HG_ASSERT(hgDeviceGetCountStatus);
+    if (deviceCount <= 0) {
+        return "No visible PPU devices (hgDeviceGetCount reported " + std::to_string(deviceCount) + ")";
+    }
+    return {};
 }
 
 // Check device selection and a small allocation before running any testcase.
@@ -356,7 +477,8 @@ int main(int argc, char **argv) {
     program.add_argument("-p", "--testcasePrefixes").help("Testcase(s) to run (by prefix)")
         .nargs(argparse::nargs_pattern::at_least_one).append().store_into(testcasePrefixes);
     program.add_argument("-v", "--verbose").help("Verbose output").store_into(gSettings.verbose);
-    program.add_argument("-s", "--skipVerification").help("Skips data verification after copy")
+    program.add_argument("-s", "--skipVerification")
+        .help("Skip post-copy data verification. For multinode pairs, also skip preparation, warmup and destination reset checks.")
         .store_into(gSettings.skipVerification);
     program.add_argument("-d", "--disableAffinity").help("Disable automatic CPU affinity control")
         .store_into(gSettings.disableAffinity);
@@ -366,7 +488,7 @@ int main(int argc, char **argv) {
     program.add_argument("-m", "--useMean").help("Use mean instead of median for results").store_into(gSettings.useMean);
 
     program.add_argument("--nBlocks").help("Block count for SM bulk/striding copy and pointer-chase tests [default: -1, automatic]").store_into(gSettings.nBlocks);
-    program.add_argument("--nThreads").help("Threads per block for SM bulk/striding copy [default: -1, automatic]").store_into(gSettings.nThreads);
+    program.add_argument("--nThreads").help("Threads per block for SM copies. Explicit bulk geometry requires a multiple of 32 [default: -1, automatic]").store_into(gSettings.nThreads);
     program.add_argument("--displayUR").help("Show utilization ratio matrices in D2D Tests").store_into(gSettings.displayUR);
     program.add_argument("--enableSplitSizeReadOptimize").help("Split single-node and multinode CE reads [true|false, default: true]")
         .default_value(gSettings.enableSplitSizeReadOptimize)
@@ -379,6 +501,10 @@ int main(int argc, char **argv) {
     program.add_argument("-P", "--targetNumPairs")
         .help("Target pairs for multinode device-to-device pair tests; specifying this option shuffles pair order [default: -1, rank order]")
         .metavar("N").store_into(gSettings.targetNumPairs);
+    program.add_argument("--maxConcurrentPairs")
+        .help("Schedule of multinode device-to-device pair tests: -1 keeps the sequential path, 0 runs phases of up to "
+              "floor(MPI ranks / 2) endpoint-disjoint rank pairs, N caps each phase at N pairs [default: -1]")
+        .metavar("N").store_into(gSettings.maxConcurrentPairs);
     program.add_argument("-H", "--useHugePages").help("Use Transparent Huge Pages for host allocations").store_into(gSettings.useHugePages);
     std::vector<std::string> pairUuids;
     program.add_argument("--pair")
@@ -486,6 +612,11 @@ int main(int argc, char **argv) {
         if (shouldOutput) output->recordError("bufferSize, testSamples and loopCount must be greater than 0");
         return 1;
     }
+    constexpr int kMaxLoopCount = std::numeric_limits<int>::max();
+    if (loopCountArg > kMaxLoopCount) {
+        if (shouldOutput) output->recordError("--loopCount must not exceed " + std::to_string(kMaxLoopCount));
+        return 1;
+    }
     if (static_cast<unsigned long long>(bufferSizeArg) > std::numeric_limits<size_t>::max() / _MiB) {
         if (shouldOutput) output->recordError("bufferSize is too large to represent in bytes");
         return 1;
@@ -496,6 +627,25 @@ int main(int argc, char **argv) {
     }
     if (gSettings.nThreads != -1 && gSettings.nThreads <= 0) {
         if (shouldOutput) output->recordError("nThreads must be -1 (auto) or greater than 0");
+        return 1;
+    }
+    if (gSettings.maxConcurrentPairs < -1) {
+        std::stringstream errmsg;
+        errmsg << "ERROR: Invalid maxConcurrentPairs value: " << gSettings.maxConcurrentPairs
+               << ". Use -1 for the sequential path, 0 for full phases, or a positive phase limit.";
+        if (shouldOutput) output->recordError(errmsg.str());
+        return 1;
+    }
+    if (gSettings.maxConcurrentPairs > worldSize / 2) {
+        if (shouldOutput) {
+            if (worldSize < 2) {
+                output->recordError("A positive --maxConcurrentPairs limit requires at least two MPI ranks");
+            } else {
+                output->recordError("--maxConcurrentPairs " + std::to_string(gSettings.maxConcurrentPairs) +
+                                    " exceeds the maximum of " + std::to_string(worldSize / 2) +
+                                    " rank pairs per phase for " + std::to_string(worldSize) + " MPI ranks");
+            }
+        }
         return 1;
     }
 
@@ -526,17 +676,79 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    int hggcDriverApiVersion = 0;
-    std::string versionCheckError;
-    int versionCheckFailed = !validateHggcRuntimeAndDriver(output, nullptr, &hggcDriverApiVersion, versionCheckError);
+    if (testcasePrefixes.size() > 0) {
+        testcasesToRun = expandTestcases(testcases, testcasePrefixes);
+        if (testcasesToRun.size() == 0) {
+            if (shouldOutput) output->recordError("Specified list of testcase prefixes did not match any testcases");
+            return 1;
+        }
+    }
+
+    const auto smCopyTargets = findSmCopyTargets(testcases, testcasesToRun);
+    if (smCopyTargets.singleNode || smCopyTargets.multinode) {
+        if (!gSettings.useNormalCopy && gSettings.nThreads % WARP_SIZE != 0) {
+            if (shouldOutput) output->recordError("SM bulk copies require --nThreads to be a multiple of " + std::to_string(WARP_SIZE));
+            return 1;
+        }
+        if (gSettings.useNormalCopy) {
+            const auto maxGridThreads = std::min<uint64_t>(UINT32_MAX, gSettings.bufferSizeMiB * _MiB / sizeof(uint4));
+            if (static_cast<uint64_t>(gSettings.nBlocks) * gSettings.nThreads > maxGridThreads) {
+                if (shouldOutput) output->recordError("--useNormalCopy requires --nBlocks * --nThreads <= " +
+                                                      std::to_string(maxGridThreads) + " for this buffer size");
+                return 1;
+            }
+        }
+    }
+
 #ifdef MULTINODE
-    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &versionCheckFailed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+    const bool concurrentPairsRequested = gSettings.isConcurrentPairSchedule();
+    bool hasConcurrentPairTests = false;
+    const bool noteShuffledPairOrder = gSettings.verbose && gSettings.targetNumPairsSpecified && gSettings.targetNumPairs != 0;
+    if (worldSize > 1 && (concurrentPairsRequested || noteShuffledPairOrder)) {
+        bool hasRankPairTestcase = testcasesToRun.empty();
+        hasConcurrentPairTests = concurrentPairsRequested && testcasesToRun.empty();
+        for (const auto& testcaseID : testcasesToRun) {
+            Testcase* test;
+            try {
+                test = findTestcase(testcases, testcaseID);
+            } catch (const std::string&) {
+                continue;
+            }
+            const auto support = test->supportedPairSchedule();
+            if (support != PairScheduleMode::None) hasRankPairTestcase = true;
+            if (concurrentPairsRequested && support == PairScheduleMode::Concurrent) {
+                hasConcurrentPairTests = true;
+                break;
+            }
+        }
+        if (hasConcurrentPairTests) {
+            if (gSettings.targetNumPairs == 0) {
+                if (shouldOutput) output->recordError("-P 0 selects no pairs for concurrent D2D measurement");
+                return 1;
+            }
+            std::string note = "NOTE: Multinode D2D rank pairs are measured concurrently in phases; "
+                               "each PPU takes part in at most one rank pair per phase.";
+            if (gSettings.targetNumPairsSpecified) note += " -P selects the pair set; the scheduler determines phase order.";
+            output->recordWarning(note);
+        } else if (hasRankPairTestcase && noteShuffledPairOrder) {
+            OUTPUT << "NOTE: Multinode D2D rank pairs are executed in a shuffled order, "
+                      "final result matrices remain ordered by rank."
+                   << std::endl << std::endl;
+        }
+    }
 #endif
-    if (versionCheckFailed) {
+
+    int hggcDriverApiVersion = 0;
+    const std::string startupError = validateStartupEnvironment(hggcDriverApiVersion);
+    int startupFailed = !startupError.empty();
+#ifdef MULTINODE
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &startupFailed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+#endif
+    if (startupFailed) {
         std::string errors;
-        if (!versionCheckError.empty()) {
+        if (!startupError.empty()) {
             std::ostringstream msg;
-            msg << versionCheckError << " on " << env->getHostname() << ", rank = " << worldRank << '\n';
+            msg << startupError << " on " << env->getHostname() << ", rank = " << worldRank << '\n';
             errors = msg.str();
         }
 #ifdef MULTINODE
@@ -557,9 +769,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    HG_ASSERT(hgInit(0));
     HGML_ASSERT(hgmlInit());
-    HG_ASSERT(hgDeviceGetCount(&deviceCount));
 
     if (hasPpuPair()) {
         if (normalizeUuidString(ppuPairUuid0) == normalizeUuidString(ppuPairUuid1)) {
@@ -625,6 +835,16 @@ int main(int argc, char **argv) {
 
     output->recordDevices(deviceCount);
 
+#ifdef MULTINODE
+    if (worldSize > 1 && !rankDevicesAreDistinct()) {
+        if (hasConcurrentPairTests) {
+            if (shouldOutput) output->recordError("Concurrent pairs require a distinct PPU per MPI rank");
+            return 1;
+        }
+        output->recordWarning("Repeated PPU UUID: cells between ranks on the same PPU measure loopback bandwidth.");
+    }
+#endif
+    if (!validateSmCopyDeviceLimits(smCopyTargets)) return 1;
     if (!runtimeSanityCheck()) return 1;
 
     // Collect requested vpipe-id options and warn if build-time support is disabled.
@@ -661,14 +881,6 @@ int main(int argc, char **argv) {
 
     sm = getDeviceCompCap();
 
-    if (testcasePrefixes.size() > 0) {
-        testcasesToRun = expandTestcases(testcases, testcasePrefixes);
-        if (testcasesToRun.size() == 0) {
-            if (shouldOutput) output->recordError("Specified list of testcase prefixes did not match any testcases");
-            return 1;
-        }
-    }
-
     if (hasPpuPair() && !selectedTestcasesIncludePpuPairRelevant(testcases, testcasesToRun)) {
         std::string warning = "NOTE: --pair is set but none of the selected testcases are device-to-device tests that use the "
             "PPU pair (single-node memcpy/latency or multinode device-to-device). The pair filter has no effect "
@@ -681,41 +893,27 @@ int main(int argc, char **argv) {
     // device synchronization, so loading in the middle of a test can deadlock.
     preloadKernels(deviceCount);
 
-    // Emit a NOTE explaining that explicit -P shuffles rank pairs, while final matrices remain ordered by rank.
-#ifdef MULTINODE
-    if (gSettings.verbose && gSettings.targetNumPairsSpecified && gSettings.targetNumPairs != 0 && worldSize > 1) {
-        bool hasRankPairTestcase = testcasesToRun.empty();
-        for (const auto& testcaseID : testcasesToRun) {
-            Testcase* test;
-            try {
-                test = findTestcase(testcases, testcaseID);
-            } catch (const std::string&) {
-                continue;
-            }
-            const auto key = test->testKey();
-            if (key.find("multinode_device_to_device_memcpy_") == 0 ||
-                key.find("multinode_device_to_device_bidirectional_memcpy_") == 0) {
-                hasRankPairTestcase = true;
-                break;
-            }
-        }
-        if (hasRankPairTestcase) {
-            OUTPUT << "NOTE: Multinode D2D rank pairs are executed in a shuffled order, "
-                      "final result matrices remain ordered by rank."
-                   << std::endl << std::endl;
-        }
+    int failed = 0;
+    bool stopRemainingTestcases = false;
+    if (testcasesToRun.empty()) {
+        for (auto *testcase : testcases) testcasesToRun.push_back(testcase->testKey());
     }
-#endif
-
-    if (testcasesToRun.size() == 0) {
-        // run all testcases
-        for (auto testcase : testcases) {
-            runTestcase(testcases, testcase->testKey());
+    for (const auto &id : testcasesToRun) {
+        if (stopRemainingTestcases) {
+            if (shouldOutput) {
+                std::string name = id;
+                try {
+                    name = findTestcase(testcases, id)->testKey();
+                } catch (const std::string &) {
+                    // Keep the selector when it has no registered testcase.
+                }
+                output->addTestcase(name, SBW_SKIPPED, "Stopped after a pair testcase failure");
+            }
+            continue;
         }
-    } else {
-        for (const auto& testcaseIndex : testcasesToRun) {
-            runTestcase(testcases, testcaseIndex);
-        }
+        const auto outcome = runTestcase(testcases, id);
+        failed |= outcome != TestcaseOutcome::Complete;
+        stopRemainingTestcases = outcome == TestcaseOutcome::StopSuite;
     }
 
     output->print();
@@ -725,5 +923,8 @@ int main(int argc, char **argv) {
     }
 
     output->printInfo();
-    return 0;
+#ifdef MULTINODE
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+#endif
+    return failed;
 }
