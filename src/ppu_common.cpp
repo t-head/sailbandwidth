@@ -21,6 +21,7 @@
 #include <unordered_set>
 
 #include "common.h"
+#include "inline_common.h"
 #include "ppu_common.h"
 
 #ifdef USE_VPIPEID
@@ -88,6 +89,14 @@ std::vector<unsigned long long> splitReadSize(unsigned long long size, int split
     return splitSizes;
 }
 
+std::vector<unsigned long long> aggregateCopySizes(unsigned long long size, bool ceRead,
+                                                    const std::vector<int>& deviceIds) {
+    if (!ceRead || deviceIds.empty() || !isReadCeSplitEnabled(false, true)) return {size};
+    std::vector<int> remoteTypes;
+    for (int device : deviceIds) remoteTypes.push_back(static_cast<int>(detectIcnRemoteType(device)));
+    return splitReadSize(size, getReadCeSplitCount(false, remoteTypes, deviceIds, "devices", true));
+}
+
 // ppu common helpers
 namespace {
 struct ppuDispatchMask_105 {
@@ -127,7 +136,11 @@ void setCUMask(int dev, const void* func) {
         constexpr uint64_t kCUDispatchMaskL = 0x00000000000FFFFF;
         constexpr uint64_t kCUDispatchMaskH = 0x000FFFFF00000000;
         ppuDispatchMask_105 cuMask = {0};
-        if (gSettings.isSingleDie) {
+        if (gSettings.cuMask != 0) {
+            cuMask.cu_mask = gSettings.cuMask;
+        } else if (gSettings.dieId == 1) {
+            cuMask.cu_mask = kCUDispatchMaskH;
+        } else if (gSettings.isSingleDie) {
             cuMask.cu_mask = kCUDispatchMaskL;
         } else {
             cuMask.cu_mask = kCUDispatchMaskH | kCUDispatchMaskL;
@@ -225,9 +238,9 @@ sailbandwidthIcnRemoteType detectIcnRemoteType(unsigned int deviceIndex) {
         return result;
     }
     hgmlDevice_t device = nullptr;
-    rc = hgmlDeviceGetHandleByIndex(deviceIndex, &device);
+    rc = hgmlDeviceGetHandleByUUID(getDeviceUuidString(deviceIndex).c_str(), &device);
     if (rc != HGML_SUCCESS) {
-        fprintf(stderr, "hgmlDeviceGetHandleByIndex(%u) failed: %s\n", deviceIndex, hgmlErrorString(rc));
+        fprintf(stderr, "Cannot resolve visible device %u by UUID: %s\n", deviceIndex, hgmlErrorString(rc));
         hgmlShutdown();
         return result;
     }
@@ -318,6 +331,11 @@ HGresult EitTableProvider::setStreamToVpipeId(HGstream stream, HGdeviceptr buffe
         return result;
     }
     return hgStreamSynchronize(stream);
+}
+
+bool EitTableProvider::supportsLinkControl(bool needsStreamHint) {
+    const auto& provider = getInstance();
+    return provider.copyPrimitiveResult == hggcSuccess && (!needsStreamHint || provider.streamHintResult == hggcSuccess);
 }
 
 HGresult EitTableProvider::setStreamToRingId(HGstream stream, uint32_t ringId) {

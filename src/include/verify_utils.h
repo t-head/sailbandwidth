@@ -33,7 +33,11 @@ std::string validateVerificationSpec();
 
 // SAILBW_VERIFY: corrupt the buffer head if this link is one of the requested ones.
 void verifyInjectFaultIfRequested(HGdeviceptr buffer, unsigned long long size, int linkSrcId,
-                                  int linkDstId, const std::shared_ptr<NodeHelper>& nodeHelper);
+                                  int linkDstId, const std::shared_ptr<NodeHelper>& nodeHelper,
+                                  bool hostBuffer = false);
+bool verifyEndpointMismatch(const MemcpyBuffer* endpoint, size_t words, const unsigned int* pattern,
+                            unsigned int periodWords, const std::shared_ptr<NodeHelper>& helper,
+                            decltype(&memcmpKernel) compare = memcmpKernel);
 
 // Report a verification failure (optionally dumped via SAILBW_DUMP_PATH). hostInitPattern may be
 // null when the verified buffer's pre-fill pattern is unknown.
@@ -47,6 +51,24 @@ void verifyReportPatternFailure(const MemcpyBuffer* owner, HGdeviceptr buffer,
                                 unsigned int numPatternElements, const char* patternName);
 
 enum class ReportStage { Data, Preparation, Warmup, DestinationReset, PostCopy };
+const char* verificationStageName(ReportStage stage);
+
+unsigned int getChunkVerifySrcSeed(size_t chunkIndex);
+void xorshift2MBPattern(unsigned int* buffer, unsigned int seed);
+void memsetPatternHelper(HGdeviceptr buffer, unsigned long long size, unsigned int seed,
+                         std::shared_ptr<NodeHelper> nodeHelper);
+void initializeCopyEndpoints(const MemcpyDispatchInfo& info, ReportStage stage);
+void verifyCopyCheckpoint(const MemcpyDispatchInfo& info, VerificationLayout layout,
+                          ReportStage stage, unsigned int sample);
+
+// Stage checks return a local report. The caller agrees on failure with every
+// participating process before publishing diagnostics or terminating the run.
+std::string verifyStageMismatch(const MemcpyBuffer* src, const MemcpyBuffer* dst,
+                                const MemcpyBuffer* checked, const unsigned int* pattern,
+                                size_t words, unsigned int patternWords, ReportStage stage,
+                                unsigned int sample, size_t transport);
+std::string checkLocalReadInput(const MemcpyBuffer* src, const MemcpyBuffer* dst,
+                                size_t words, ReportStage stage, unsigned int sample, size_t transport);
 
 #ifdef MULTINODE
 std::string dumpAndFormatPairMismatch(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,

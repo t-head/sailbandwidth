@@ -227,8 +227,11 @@ class NodeHelperSingle : public NodeHelper {
     void streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream);
 };
 
+enum class VerificationLayout { Copy, ReadOnly, WriteOnly };
+
 class MemcpyInitiator {
  public:
+    virtual VerificationLayout verificationLayout() const { return VerificationLayout::Copy; }
     const P2PType p2pType;
     explicit MemcpyInitiator(P2PType type) : p2pType(type) {}
     P2PType getP2PType() const noexcept { return p2pType; }
@@ -273,6 +276,7 @@ class MemcpyInitiatorSM : public MemcpyInitiator {
 
 class MemcpyInitiatorSMReadOnly : public MemcpyInitiatorSM {
  public:
+    VerificationLayout verificationLayout() const override { return VerificationLayout::ReadOnly; }
     // Calculate the truncated sizes used by copy kernels (read-only: only src buffer is accessed)
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk) override;
     size_t memcpyFunc(MemcpyDescriptor& desc, MemcpyDispatchInfo* info = nullptr) override;
@@ -286,6 +290,7 @@ class MemcpyInitiatorSMReadOnly : public MemcpyInitiatorSM {
 
 class MemcpyInitiatorSMWriteOnly : public MemcpyInitiatorSM {
  public:
+    VerificationLayout verificationLayout() const override { return VerificationLayout::WriteOnly; }
     // Calculate the truncated sizes used by copy kernels (write-only: only dst buffer is accessed)
     size_t getAdjustedCopySize(size_t src_size, size_t dst_size, HGstream stream, bool use_bulk) override;
     size_t memcpyFunc(MemcpyDescriptor& desc, MemcpyDispatchInfo* info = nullptr) override;
@@ -400,6 +405,7 @@ class MemcpyOperation : public MemoryOperation {
 
     double worstCoefficientOfVariation() const { return worstCoeffOfVariation_; }
 
+    bool requireStageChecks = false;
     IcnReadConfig icnReadConfig = {};
     // Lists of paired nodes will be executed simultaneously
     // context of srcBuffers is preferred (if not host) unless otherwise specified

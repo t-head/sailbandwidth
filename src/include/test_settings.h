@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Default constants with explicit units and fixed-width types
 constexpr std::uint64_t kDefaultLoopCount = 16;
@@ -50,6 +51,7 @@ struct TestSettings {
     // Boolean flags
     bool verbose = false;
     bool skipVerification = false;
+    bool verifyStages = false;
     bool disableAffinity = false;
     bool disablePerformanceCache = false;
     bool useMean = false;
@@ -88,6 +90,17 @@ struct TestSettings {
     bool testLocalCopy = false;
     bool displayUR = false;
     bool checkUtilizationThreshold = false;
+    int warmupCount = 4;
+    int congestionStreams = 7;  // Logical peers before CE read splitting
+    int simulateCards = 8;
+    int stressRounds = 1;
+    uint64_t stressRound = 1;
+    int dieId = -1;
+    uint64_t cuMask = 0;
+    int ldPolicy = 0, stPolicy = 0, remotePolicy = 1, routeMode = 1;
+    std::vector<int> initiators, peers;
+    bool selectsDevices() const { return !initiators.empty() || !peers.empty(); }
+    bool includesTransfer(int initiator, int peer) const;
 };
 
 extern TestSettings gSettings;

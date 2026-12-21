@@ -92,6 +92,8 @@ typedef struct IcnReadConfig {
    uint32_t vpipeId = 0;
    int vpipeIdForDie0 = -1;
    int vpipeIdForDie1 = -1;
+   int diagnosticLink = -1;
+   bool localRead = false;
 } IcnReadConfig;
 
 struct ReadCeUtilizationPlan {
@@ -104,12 +106,16 @@ bool isReadCeSplitEnabled(bool isMultinode = false, bool isAggregate = false);
 int getReadCeSplitCount(bool isMultinode, const std::vector<int>& remoteTypes, const std::vector<int>& endpointIds, const char* endpointName, bool isAggregate = false);
 std::vector<unsigned long long> splitReadSize(unsigned long long size, int splitCount);
 
+std::vector<unsigned long long> aggregateCopySizes(unsigned long long size, bool ceRead,
+                                                    const std::vector<int>& deviceIds);
+
 // vpipe id class
 class EitTableProvider {
  public:
     static HGresult hgMemCreateEx(HGmemGenericAllocationHandle* handle, size_t size, const HGmemAllocationProp* prop, unsigned long long flags);
     static HGresult setStreamToVpipeId(HGstream stream, HGdeviceptr buffer, uint32_t vpipeId);
     static HGresult setStreamToRingId(HGstream stream, uint32_t ringId);
+    static bool supportsLinkControl(bool needsStreamHint);
 
  private:
     EitTableProvider();

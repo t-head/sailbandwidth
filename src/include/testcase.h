@@ -306,6 +306,12 @@ class Testcase {
     // Device-to-device SM copies share the bulk kernel's whole-warp launch requirement.
     virtual bool usesSmDeviceCopy() const { return false; }
 
+    // Synthetic stress cases must not be part of the default benchmark sweep.
+    virtual unsigned int diagnosticId() const { return 0; }
+    bool diagnosticOnly() const { return diagnosticId() != 0; }
+    unsigned int listId(unsigned int index) const { return diagnosticOnly() ? diagnosticId() : index; }
+    static void clearPerformanceCache() { globalTestCache.clear(); }
+
     // Returns true if the testcase can be run on the current system
     virtual FilterResult filter() {
         return FilterResult::pass();
@@ -421,6 +427,8 @@ class DeviceLocalCopyTransfer : public Testcase {
     static std::string generateDesc(CopyInitiator initiator);
     std::string buildOutputLabel() const;
 };
+
+void appendConcurrentCopyDiagnostics(std::vector<Testcase*>& tests);
 
 class DeviceLocalReadSM : public Testcase {
  public:

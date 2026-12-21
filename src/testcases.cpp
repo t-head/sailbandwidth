@@ -348,7 +348,8 @@ void DeviceToDeviceTransfer::run(unsigned long long size, unsigned long long loo
             if ((!gSettings.testLocalCopy || hasPpuPair()) && peerDeviceId == srcDeviceId) {
                 continue;
             }
-            if (!isPpuPairEndpoint(srcDeviceId) || !isPpuPairEndpoint(peerDeviceId)) {
+            if (!gSettings.includesTransfer(srcDeviceId, peerDeviceId) ||
+                !isPpuPairEndpoint(srcDeviceId) || !isPpuPairEndpoint(peerDeviceId)) {
                 continue;
             }
 
@@ -502,7 +503,8 @@ void DeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned long lon
             if ((!gSettings.testLocalCopy || hasPpuPair()) && peerDeviceId == srcDeviceId) {
                 continue;
             }
-            if (!isPpuPairEndpoint(srcDeviceId) || !isPpuPairEndpoint(peerDeviceId)) {
+            if (!gSettings.includesTransfer(srcDeviceId, peerDeviceId) ||
+                !isPpuPairEndpoint(srcDeviceId) || !isPpuPairEndpoint(peerDeviceId)) {
                 continue;
             }
             pairs.push_back({srcDeviceId, peerDeviceId});

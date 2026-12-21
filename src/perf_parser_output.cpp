@@ -148,7 +148,7 @@ void PerfParserOutput::printInfo() {
 void PerfParserOutput::listTestcases(const std::vector<Testcase*> &testcases) {
     if (!shouldOutput) return;
     for (size_t i = 0; i < testcases.size(); i++) {
-        std::cout << i << ", " << testcases[i]->testKey() << ": " << testcases[i]->testDesc() << "\n";
+        std::cout << testcases[i]->listId(i) << ", " << testcases[i]->testKey() << ": " << testcases[i]->testDesc() << "\n";
     }
 }
 

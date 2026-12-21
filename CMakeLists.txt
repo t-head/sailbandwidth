@@ -54,9 +54,12 @@ endif()
 set(src
     src/testcase.cpp
     src/testcases.cpp
+    src/testcases_debug.cpp
+    src/debug_options.cpp
     src/kernels.cu
     src/memcpy.cpp
     src/verify_utils.cpp
+    src/verify_stages.cpp
     src/ppu_common.cpp
     src/sailbandwidth.cpp
     src/multinode_memcpy.cpp

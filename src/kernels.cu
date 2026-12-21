@@ -740,7 +740,7 @@ size_t copyKernel(MemcpyDescriptor &desc) {
     bool isWrite = false;
     bool isLocalCopy = false;
     if (desc.dstBuffer->getMPIRank() == -1 && desc.srcBuffer->getMPIRank() == -1) {
-        isWrite = desc.srcBuffer->getPrimaryCtx() == ctx;
+        isWrite = !desc.icnReadConfig.localRead && desc.srcBuffer->getPrimaryCtx() == ctx;
         isLocalCopy = desc.dstBuffer->getBufferIdx() == desc.srcBuffer->getBufferIdx();
     }
 #ifdef MULTINODE
@@ -785,7 +785,8 @@ size_t copyKernel(MemcpyDescriptor &desc) {
 
         return sizeInElement * sizeof(uint4);
     } else {
-        int ldCp = LD_VOLATILE, stCp = ST_VOLATILE, rmtCp = RMT_VOLATILE, rtmd = RTMD_PA;
+        int ldCp = gSettings.ldPolicy, stCp = gSettings.stPolicy;
+        int rmtCp = gSettings.remotePolicy, rtmd = gSettings.routeMode;
 
         if (isWrite) {
             int realLdCp = ldCp;
@@ -864,7 +865,7 @@ HGresult spinKernel(volatile int *latch, HGstream mainstream, HGstream die0strea
 
         unsigned long long timeoutClocks = clocksPerMs * timeoutMs;
         spinKernelDevice<<<1, 1, 0, die0stream>>>(latch, timeoutClocks);
-        spinKernelDevice<<<1, 1, 0, die1stream>>>(latch, timeoutClocks);
+        if (die1stream) spinKernelDevice<<<1, 1, 0, die1stream>>>(latch, timeoutClocks);
     } else {
         HG_ASSERT(hgStreamGetCtx(mainstream, &ctx));
         HG_ASSERT(hgCtxGetDevice(&dev));
