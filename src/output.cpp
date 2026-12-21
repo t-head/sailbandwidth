@@ -19,6 +19,7 @@
 #include "inline_common.h"
 #include "output.h"
 #include "sailbandwidth_version.h"
+#include "utilization_threshold.h"
 
 #include <cctype>
 #include <math.h>
@@ -237,28 +238,81 @@ void Output::addTestcaseResults(const PeerValueMatrix<double> &bandwidthValues, 
     OUTPUT << std::fixed << std::setprecision(2) << bandwidthValues << std::endl;
 }
 
+static void displayThresholdCounts(int passed, int failed, int unchecked) {
+    OUTPUT << passed << " transport(s) pass, " << failed << " transport(s) fail";
+    if (unchecked) OUTPUT << ", " << unchecked << " transport(s) unchecked";
+    OUTPUT << std::endl;
+}
+
+static void displayUtilizationThresholdMatrix(const PeerValueMatrix<double> &utilizationValues,
+                                              double threshold, int unchecked, int &passCount, int &failureCount) {
+    int casePassCount = 0;
+    int caseFailureCount = 0;
+    OUTPUT << "======== Threshold: " << threshold << "% ========" << std::endl;
+    OUTPUT << "  ";
+    for (int column = 0; column < utilizationValues.m_columns; ++column) {
+        OUTPUT << std::setw(10) << column;
+    }
+    OUTPUT << std::endl;
+
+    for (int row = 0; row < utilizationValues.m_rows; ++row) {
+        OUTPUT << std::setw(2) << row;
+        for (int column = 0; column < utilizationValues.m_columns; ++column) {
+            const auto &value = utilizationValues.value(row, column);
+            if (!value) {
+                OUTPUT << std::setw(10) << "N/A";
+                continue;
+            }
+            const bool passed = meetsD2DUtilizationThreshold(*value, threshold);
+            OUTPUT << std::setw(10) << (passed ? "pass" : "fail");
+            if (passed) {
+                ++casePassCount;
+                ++passCount;
+            } else {
+                ++caseFailureCount;
+                ++failureCount;
+            }
+        }
+        OUTPUT << std::endl;
+    }
+    OUTPUT << std::endl;
+    OUTPUT << "Threshold check: ";
+    displayThresholdCounts(casePassCount, caseFailureCount, unchecked);
+    OUTPUT << std::endl;
+}
+
 void Output::displayUtilizationRatioMatrix(const PeerValueMatrix<double> &bandwidthValues,
                                            bool isMultiTest,
                                            const std::string &prefix,
                                            const ReadCeUtilizationPlan &readCePlan,
                                            const std::string &suffix) {
-    if (gSettings.displayUR) {
-        PeerValueMatrix<double> bandwidthURValues(bandwidthValues.m_rows,
-                                                  bandwidthValues.m_columns,
-                                                  bandwidthValues.key);
-        bandwidthURValues.dataFlow = bandwidthValues.dataFlow;
-        if (computeUR(bandwidthValues, bandwidthURValues, isMultiTest, readCePlan)) {
-            Output::addTestcaseResults(bandwidthURValues, prefix + suffix);
-        } else {
-            // output->recordWarning("Failed to get singleDieMinPath. The icnlink number is set as 1 by default.");
-            WARN("Unable to display Bandwidth Utilization Ratio Matrix.");
-            gSettings.displayUR = false;
-        }
+    if (!gSettings.displayUR) return;
+
+    PeerValueMatrix<double> bandwidthURValues(bandwidthValues.m_rows, bandwidthValues.m_columns,
+                                               bandwidthValues.key, false);
+    bandwidthURValues.dataFlow = bandwidthValues.dataFlow;
+    const int unchecked = computeUR(bandwidthValues, bandwidthURValues, isMultiTest, readCePlan);
+    if (unchecked) {
+        WARN("Unable to determine link capacity for some transports.");
+        if (!gSettings.checkUtilizationThreshold) return;
+    }
+    Output::addTestcaseResults(bandwidthURValues, prefix + suffix);
+    if (!gSettings.checkUtilizationThreshold) return;
+
+    const auto threshold = getD2DUtilizationThreshold(bandwidthValues.key, sm);
+    if (threshold) {
+        displayUtilizationThresholdMatrix(bandwidthURValues, *threshold, unchecked,
+                                          utilizationPassCount, utilizationFailureCount);
+        utilizationUncheckedCount += unchecked;
+        hasUtilizationThresholdResults = true;
     }
 }
 
 void Output::print() {
-    // NO-OP
+    if (hasUtilizationThresholdResults) {
+        OUTPUT << "Bandwidth utilization threshold check: ";
+        displayThresholdCounts(utilizationPassCount, utilizationFailureCount, utilizationUncheckedCount);
+    }
 }
 
 void Output::recordErrorCurrentTest(const std::string &errorLine1, const std::string &errorLine2) {

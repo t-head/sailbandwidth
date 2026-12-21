@@ -162,15 +162,14 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
         WARN("Failed to get device handle.");
         return false;
     } else {
-        hgmlFieldValue_t values;
-        int valuesCount = 1;
+        hgmlFieldValue_t values{};
 
         values.fieldId = HGML_FI_DEV_ICNLINK_SPEED_MBPS_L0;
-        hgmlDeviceGetFieldValues(srcHandle, valuesCount, &values);
-        if (values.hgmlReturn == HGML_SUCCESS) {
+        if (hgmlDeviceGetFieldValues(srcHandle, 1, &values) == HGML_SUCCESS &&
+            values.hgmlReturn == HGML_SUCCESS) {
             icnSpeed = values.value.uiVal / 1024;
         } else {
-            // output->recordWarning("Failed to get field values. The icnlink speed is set as 50 GB/s by default.");
+            if (gSettings.checkUtilizationThreshold) return false;
             WARN("Failed to get field values. The icnlink speed is set as 50 GB/s by default.");
         }
     }
@@ -180,14 +179,15 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
             int activeLinkNum = 0;
             for (int curLink = 0; curLink < maxIcnLinks; curLink++) {
                 hgmlEnableState_t isActive;
-                hgmlDeviceGetIcnLinkState(srcHandle, curLink, &isActive);
+                if (hgmlDeviceGetIcnLinkState(srcHandle, curLink, &isActive) != HGML_SUCCESS) return false;
                 if (isActive == HGML_FEATURE_ENABLED) activeLinkNum++;
             }
+            if (activeLinkNum == 0 && gSettings.checkUtilizationThreshold) return false;
             minPath = activeLinkNum > 0 ? activeLinkNum : nDies;
         } else {
             int singleDieMinPath = 1;
             if (hggcDeviceGetP2PAttribute(&singleDieMinPath, (hggcDeviceP2PAttr)(minPathEnum), srcDev, dstDev) != hggcSuccess) {
-                // output->recordWarning("Failed to get singleDieMinPath. The icnlink number is set as 1 by default.");
+                if (gSettings.checkUtilizationThreshold) return false;
                 WARN("Failed to get singleDieMinPath. The icnlink number is set as 1 by default.");
                 singleDieMinPath = 1;
             }
@@ -205,6 +205,7 @@ bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, boo
 
     *icnTotalBW = minPath * icnSpeed;
     if (key.find("bidirectional") != std::string::npos) *icnTotalBW *= 2;
+    if (*icnTotalBW <= 0) return false;
 
     return true;
 }
