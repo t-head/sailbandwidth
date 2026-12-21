@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 30
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       WORKER_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
     outputs:
       matrix: ${{ steps.stage.outputs.matrix }}
@@ -177,7 +177,7 @@ jobs:
       matrix: ${{ fromJSON(needs.stage.outputs.matrix) }}
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       SMOKE_NODES: ${{ matrix.nodes }}
       SMOKE_GROUP: ${{ matrix.id }}
       SMOKE_BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
@@ -231,7 +231,7 @@ jobs:
     timeout-minutes: 30
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       BUILD_REVISION: ${{ needs.stage.outputs.revision }}
       BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
       BUILD_SDK: ${{ needs.stage.outputs.sdk }}

@@ -76,10 +76,10 @@ have the matching SDK; both MPI workers must also match the producer Open MPI
 packages. A mismatch fails worker setup before running any benchmark.
 
 Configure these **Actions secrets**, not Actions variables, so GitHub masks their
-values in step preambles: `SAILBANDWIDTH_NAS_CONTROLLER_MOUNT`,
-`SAILBANDWIDTH_NAS_WORKER_MOUNT`, and `SAILBANDWIDTH_NAS_SUBDIR`. The mounts must
-refer to the same storage, the named subdirectory must already exist, and the
-CPU staging runner must be able to create a run directory. The NAS root is isolated by the test workflow run ID
+values in step preambles: `SAILBANDWIDTH_NAS_CONTROLLER_MOUNT` and
+`SAILBANDWIDTH_NAS_WORKER_MOUNT`. The mounts must refer to the same storage. The
+workflow stores run data below their fixed `github/comm` subdirectory, which
+must already exist, and the CPU staging runner must be able to create a run directory. The NAS root is isolated by the test workflow run ID
 and attempt. Use **Re-run all jobs** to recover either workflow, not **Re-run
 failed jobs**. In particular, if a different release row failed, re-running only
 failed producer jobs might leave the successful Ubuntu 24.04 / HGGCRT 13 row

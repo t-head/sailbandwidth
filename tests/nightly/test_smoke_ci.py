@@ -31,8 +31,10 @@ class SmokeCI(unittest.TestCase):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
         self.assertNotIn("vars.SAILBANDWIDTH_NAS_", workflow)
         self.assertNotIn("SMOKE_NAS_PREFIX", workflow)
-        for setting in ("CONTROLLER_MOUNT", "WORKER_MOUNT", "SUBDIR"):
+        for setting in ("CONTROLLER_MOUNT", "WORKER_MOUNT"):
             self.assertIn(f"secrets.SAILBANDWIDTH_NAS_{setting} }}" + "}", workflow)
+        self.assertNotIn("SAILBANDWIDTH_NAS_SUBDIR", workflow)
+        self.assertEqual(workflow.count("SMOKE_NAS_SUBDIR: github/comm"), 3)
 
     def test_daily_marks_run_ownership_before_reclaiming_shared_numeric_roots(self):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
