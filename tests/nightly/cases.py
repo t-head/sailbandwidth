@@ -60,10 +60,18 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def is_multinode_pair_function_arguments(args):
+    """Recognize the four reviewed two-node maxConcurrentPairs function Cases."""
+    return (isinstance(args, list) and len(args) == 5 and args[:2] == ["-p", "multinode"] and
+            args[2] == "--maxConcurrentPairs" and args[3] in {"0", "1", "2", "4"} and args[4] == "-v")
+
+
 def validate_arguments(args):
     """Accept the reviewed benchmark subset, not arbitrary CLI or shell syntax."""
     if not isinstance(args, list) or not args or any(not isinstance(arg, str) for arg in args):
         raise ValueError("Missing benchmark arguments")
+    if is_multinode_pair_function_arguments(args):
+        return None
     seen = set()
     operation = None
     index = 0
@@ -112,10 +120,12 @@ def make_case(family, name, timeout, arguments):
     if type(timeout) is not int or timeout < 1:
         raise ValueError("Case timeout must be a positive number of seconds")
     operation = validate_arguments(arguments)
-    if bool(operation and operation.startswith("multinode_")) != (FAMILIES[family][1] > 1):
+    pair_function = is_multinode_pair_function_arguments(arguments)
+    if not pair_function and bool(operation and operation.startswith("multinode_")) != (FAMILIES[family][1] > 1):
         raise ValueError(f"{name}: benchmark mode does not match requested resources")
-    if operation is None and family != "m890p-functional":
-        raise ValueError(f"{name}: only the functional family may run the default set")
+    if operation is None and ((pair_function and family != "m890p-mpi") or
+                              (not pair_function and family != "m890p-functional")):
+        raise ValueError(f"{name}: unreviewed default or multinode prefix selection")
     return Case(family, name, timeout, arguments)
 
 

@@ -86,6 +86,8 @@ jobs:
           # Full history for potential base..head diff checks in future steps.
           fetch-depth: 0
           # sailbandwidth has no submodules, so no recursive checkout is needed.
+      - name: Initialize the run-owned NAS directory
+        run: mkdir -p "/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Build and Test on PPU
         id: ppu-test
         uses: t-head/ci-infra/cluster-run@main
@@ -199,18 +201,20 @@ jobs:
             print(json.dumps(info, indent=2, sort_keys=True))
             PYEOF
             # Copy the JUnit report and runtime information to NAS for the runner.
-            NAS_RESULT_DIR="/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.config.name }}"
+            NAS_RESULT_DIR="/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.config.name }}"
             mkdir -p "$NAS_RESULT_DIR"
             cp test-results.xml "$NAS_RESULT_DIR/" 2>/dev/null || true
             cp env_info.json "$NAS_RESULT_DIR/" 2>/dev/null || true
             exit "$TEST_EXIT_CODE"
+          host_volumes: >-
+            /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw
           cleanup_policy: on_success
 
       - name: Test summary
         if: always()
         shell: bash
         run: |
-          NAS_RESULT_DIR="/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.config.name }}"
+          NAS_RESULT_DIR="/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.config.name }}"
           XML_FILE="$NAS_RESULT_DIR/test-results.xml"
 
           if [[ ! -f "$XML_FILE" ]]; then

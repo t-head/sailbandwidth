@@ -6,7 +6,7 @@ from collections import deque
 import math
 import re
 
-from cases import VPIPE, is_vpipe_default_case, validate_arguments
+from cases import VPIPE, is_multinode_pair_function_arguments, is_vpipe_default_case, validate_arguments
 
 
 PASS = "&&&& sailbandwidth test PASSED"
@@ -92,6 +92,10 @@ def interpret_case(lines, returncode, case, group, timed_out=False):
         return status, detail, metrics
     if visible_counts != [cards]:
         return "INVALID_OUTPUT", "Runtime device count does not match the allocation", []
+    # Prefix-selected functional Cases verify every selected transfer rather than
+    # claiming the fixed performance-matrix coverage of a single -t operation.
+    if is_multinode_pair_function_arguments(case.arguments):
+        return status, detail, metrics
     try:
         expected = expected_cells(operation, ranks)
     except ValueError as error:

@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 30
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       WORKER_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
     outputs:
       matrix: ${{ steps.stage.outputs.matrix }}
@@ -114,7 +114,7 @@ jobs:
           private_stage=$(mktemp -d "$RUNNER_TEMP/sailbandwidth-stage.XXXXXX")
           stage_log="$private_stage/stage.log"
           exec > "$stage_log" 2>&1
-          phase='NAS configuration (set the three SAILBANDWIDTH_NAS Actions secrets)'
+          phase='NAS configuration (set SAILBANDWIDTH_NAS_CONTROLLER_MOUNT and SAILBANDWIDTH_NAS_WORKER_MOUNT Actions secrets)'
           : "${WORKER_NAS_MOUNT:?}" "${SMOKE_NAS_MOUNT:?}" "${SMOKE_NAS_SUBDIR:?}"
           archive="$RUNNER_TEMP/sailbandwidth-release-package/sailbandwidth_hggcrt13_ubuntu2404.tar.gz"
           metadata="$RUNNER_TEMP/sailbandwidth-release-handoff/daily.json"
@@ -177,7 +177,7 @@ jobs:
       matrix: ${{ fromJSON(needs.stage.outputs.matrix) }}
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_WORKER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       SMOKE_NODES: ${{ matrix.nodes }}
       SMOKE_GROUP: ${{ matrix.id }}
       SMOKE_BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
@@ -189,6 +189,8 @@ jobs:
           persist-credentials: false
       # cluster-run also logs controller-side source staging and cleanup.
       # Keep this value out of the worker environment.
+      - name: Initialize the run-owned NAS directory
+        run: mkdir -p "/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Mask the controller NAS mount before cluster-run
         shell: bash
         env:
@@ -211,7 +213,9 @@ jobs:
           launch_mode: ${{ matrix.nodes == 2 && 'master' || 'each-node' }}
           namespace: ppu-sched
           timeout_minutes: ${{ matrix.cluster_timeout_minutes }}
-          host_volumes: /dev/infiniband:/dev/infiniband
+          host_volumes: >-
+            /dev/infiniband:/dev/infiniband,
+            /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw
           container_options: |
             privileged: true
             host_network: true
@@ -231,7 +235,7 @@ jobs:
     timeout-minutes: 30
     env:
       SMOKE_NAS_MOUNT: ${{ secrets.SAILBANDWIDTH_NAS_CONTROLLER_MOUNT }}
-      SMOKE_NAS_SUBDIR: ${{ secrets.SAILBANDWIDTH_NAS_SUBDIR }}
+      SMOKE_NAS_SUBDIR: github/comm
       BUILD_REVISION: ${{ needs.stage.outputs.revision }}
       BUILD_SHA: ${{ needs.stage.outputs.archive_sha }}
       BUILD_SDK: ${{ needs.stage.outputs.sdk }}
