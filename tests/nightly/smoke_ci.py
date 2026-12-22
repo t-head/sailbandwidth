@@ -15,7 +15,7 @@ from report import RECORDED
 
 
 SMOKE_GROUPS = {("810e-eic", 1, 16): 4, ("m890p-cx8", 1, 8): 5, ("m890p-cx8", 2, 8): 2}
-FULL_GROUPS = {("810e-eic", 1, 16): 37, ("m890p-cx8", 1, 8): 48, ("m890p-cx8", 2, 8): 10}
+FULL_GROUPS = {("810e-eic", 1, 16): 37, ("m890p-cx8", 1, 8): 48, ("m890p-cx8", 2, 8): 14}
 DATASET_GROUPS = {"smoke": SMOKE_GROUPS, "full": FULL_GROUPS}
 SMOKE_CLUSTER_MINUTES = 90
 FULL_CLUSTER_MINUTES = 24 * 60

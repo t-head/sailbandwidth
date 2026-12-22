@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "source_revision": "c4c04400271222fe36ea95b49dbd30918711ee08",
+  "source_revision": "bffb61f02c20d1a2949e51814bc4adddcd6be123",
   "families": [
     {
       "id": "m890p-functional",
@@ -348,6 +348,34 @@
         "UMD_PLATFORM_TYPE": "1"
       },
       "cases": {
+        "test_op_multinode_maxconcurrentpairs_0_v": [
+          "-p",
+          "multinode",
+          "--maxConcurrentPairs",
+          "0",
+          "-v"
+        ],
+        "test_op_multinode_maxconcurrentpairs_1_v": [
+          "-p",
+          "multinode",
+          "--maxConcurrentPairs",
+          "1",
+          "-v"
+        ],
+        "test_op_multinode_maxconcurrentpairs_2_v": [
+          "-p",
+          "multinode",
+          "--maxConcurrentPairs",
+          "2",
+          "-v"
+        ],
+        "test_op_multinode_maxconcurrentpairs_4_v": [
+          "-p",
+          "multinode",
+          "--maxConcurrentPairs",
+          "4",
+          "-v"
+        ],
         "test_sailbandwidth_perf_device_to_device_all_from_one_read_sm_ranks_16_nnodes2": [
           "-t",
           "multinode_device_to_device_all_from_one_read_sm",

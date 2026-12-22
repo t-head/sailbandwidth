@@ -61,7 +61,7 @@ def build_fixture(root, script, link=False):
 
 class SelectionTests(unittest.TestCase):
     def test_exact_groups_and_case_identity(self):
-        for dataset, expected in (("full", [37, 48, 10]), ("smoke", [4, 5, 2])):
+        for dataset, expected in (("full", [37, 48, 14]), ("smoke", [4, 5, 2])):
             with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp) / "selection"
                 manifest = cases.generate(cases.ROOT / "families.json", root, dataset)
@@ -90,6 +90,24 @@ class SelectionTests(unittest.TestCase):
                         "test_op_host_to_all_memcpy_sm_i_1",
                     ))
                 self.assertCountEqual(longer_budgets, expected_budgets)
+
+    def test_multinode_maxconcurrentpairs_function_cases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "selection"
+            manifest = cases.generate(cases.ROOT / "families.json", root, "full")
+            group = next(row for row in manifest["groups"] if row["nodes"] == 2)
+            _, _, selected = cases.load_group(root / group["id"])
+            observed = {case.name: case.arguments for case in selected
+                        if case.name.startswith("test_op_multinode_maxconcurrentpairs_")}
+            expected = {f"test_op_multinode_maxconcurrentpairs_{limit}_v":
+                        ["-p", "multinode", "--maxConcurrentPairs", limit, "-v"]
+                        for limit in ("0", "1", "2", "4")}
+            self.assertEqual(observed, expected)
+            self.assertEqual(group["case_count"], 14)
+        for limit in ("-1", "3", "8"):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                cases.make_case("m890p-mpi", "invalid_pair_limit", 300,
+                                ["-p", "multinode", "--maxConcurrentPairs", limit, "-v"])
 
     def test_eic_execution_budget_does_not_reduce_source_timeout(self):
         for op in (LATENCY, "all_to_host_memcpy_ce"):
@@ -450,7 +468,7 @@ class ExecutionTests(unittest.TestCase):
                     self.assertFalse((root / "fresh" / later.family / later.name / "result.json").exists())
 
     def test_real_subprocess_full_generation_execution_and_excel(self):
-        self.check_execution_and_excel("full", {"810e-eic": {"PASSED": 37}, "m890p-cx8": {"PASSED": 58}})
+        self.check_execution_and_excel("full", {"810e-eic": {"PASSED": 37}, "m890p-cx8": {"PASSED": 62}})
 
     def test_real_subprocess_smoke_generation_execution_and_excel(self):
         self.check_execution_and_excel("smoke", {"810e-eic": {"PASSED": 4}, "m890p-cx8": {"PASSED": 7}})
@@ -466,7 +484,11 @@ from performance import VPIPE_TMA_SKIP_TESTS, expected_cells
 args = sys.argv[1:]
 assert args[-2:] == ['-F', 'perf']
 name = args[args.index('-t') + 1] if '-t' in args else None
-if name is None:
+if name is None and '-p' in args:
+    assert args[:-2] in (['-p', 'multinode', '--maxConcurrentPairs', limit, '-v']
+                         for limit in ('0', '1', '2', '4'))
+    name = 'multinode_device_to_device_memcpy_write_ce'
+elif name is None:
     assert args == ['--enableVpipeIdReadOptimize', '-F', 'perf']
     for test in sorted(VPIPE_TMA_SKIP_TESTS):
         print(f'Waived {{test}}: TMA is not implemented on PPU')

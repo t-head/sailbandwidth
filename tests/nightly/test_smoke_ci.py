@@ -31,8 +31,40 @@ class SmokeCI(unittest.TestCase):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
         self.assertNotIn("vars.SAILBANDWIDTH_NAS_", workflow)
         self.assertNotIn("SMOKE_NAS_PREFIX", workflow)
-        for setting in ("CONTROLLER_MOUNT", "WORKER_MOUNT", "SUBDIR"):
+        for setting in ("CONTROLLER_MOUNT", "WORKER_MOUNT"):
             self.assertIn(f"secrets.SAILBANDWIDTH_NAS_{setting} }}" + "}", workflow)
+        self.assertNotIn("SAILBANDWIDTH_NAS_SUBDIR", workflow)
+        self.assertEqual(workflow.count("SMOKE_NAS_SUBDIR: github/comm"), 3)
+
+    def test_nas_run_directory_is_created_and_mounted_on_worker(self):
+        run = '${{ github.run_id }}-${{ github.run_attempt }}'
+        runner = '- /wl_nas/github/comm:/wl_nas/github/comm:rw'
+        worker = f'/wl_nas/github/comm/{run}:/mnt/wl_nas/github/comm/{run}:rw'
+        for name in ('pr-test-ppu.yml', 'sailbandwidth-daily-test.yml'):
+            workflow = (cases.ROOT.parent.parent / '.github/workflows' / name).read_text()
+            self.assertNotIn(runner, workflow)
+            self.assertEqual(workflow.count(worker), workflow.count('uses: t-head/ci-infra/cluster-run@main'))
+            self.assertEqual(workflow.count('name: Initialize the run-owned NAS directory'), workflow.count('uses: t-head/ci-infra/cluster-run@main'))
+
+    def test_daily_missing_mount_diagnostic_names_only_mount_secrets(self):
+        workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
+        stage = workflow.split("\n  stage:\n", 1)[1].split("\n  execute:\n", 1)[0]
+        verify = stage.split("      - id: stage\n", 1)[1]
+        command = dedent(verify.split("        run: |\n", 1)[1].split("          archive=", 1)[0])
+        validation = ': "${WORKER_NAS_MOUNT:?}" "${SMOKE_NAS_MOUNT:?}" "${SMOKE_NAS_SUBDIR:?}"'
+        self.assertIn(validation, command)
+        # Inject the mount-validation failure and verify the public EXIT diagnostic.
+        command = command.replace(validation, "false")
+        with tempfile.TemporaryDirectory() as temp:
+            env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": temp, "WORKER_NAS_MOUNT": "",
+                   "SMOKE_NAS_MOUNT": "", "SMOKE_NAS_SUBDIR": "github/comm"}
+            missing = subprocess.run(["bash", "-c", command], env=env, text=True, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("::error::Daily stage failed during NAS configuration "
+                      "(set SAILBANDWIDTH_NAS_CONTROLLER_MOUNT and SAILBANDWIDTH_NAS_WORKER_MOUNT "
+                      "Actions secrets)", missing.stderr)
+        self.assertNotIn("three SAILBANDWIDTH_NAS", missing.stderr)
 
     def test_daily_marks_run_ownership_before_reclaiming_shared_numeric_roots(self):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
@@ -105,7 +137,7 @@ class SmokeCI(unittest.TestCase):
             self.assertEqual({(row["platform"], row["nodes"]):
                               (row["case_count"], row["cluster_timeout_minutes"], row["job_timeout_minutes"])
                               for row in rows}, {("m890p-cx8", 1): (48, 1440, 1465),
-                                                 ("m890p-cx8", 2): (10, 1440, 1465),
+                                                 ("m890p-cx8", 2): (14, 1440, 1465),
                                                  ("810e-eic", 1): (37, 1440, 1465)})
             manifest = cases.load_manifest(output)
             manifest["groups"].pop()
@@ -127,7 +159,7 @@ class SmokeCI(unittest.TestCase):
             smoke_ci.public_summary(summary)
 
     def test_full_public_summary_counts_not_run_but_does_not_publish_details(self):
-        summary = {"dataset": "full", "platforms": {"m890p-cx8": {"PASSED": 48, "TIMED_OUT": 1, "NOT_RUN": 9},
+        summary = {"dataset": "full", "platforms": {"m890p-cx8": {"PASSED": 52, "TIMED_OUT": 1, "NOT_RUN": 9},
                                                     "810e-eic": {"PASSED": 36, "MISSING": 1}},
                    "unexpected_results": ["diagnostic path"], "source_revision": "source metadata"}
         with self.assertRaisesRegex(ValueError, "smoke platform totals"):

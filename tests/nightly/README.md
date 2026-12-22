@@ -9,7 +9,7 @@ Generated execution groups and CSVs are run artifacts, not maintained inputs.
 | Allocation | Full | Smoke |
 | --- | ---: | ---: |
 | M890P CX8, 1 node × 8 PPUs | 48 | 5 |
-| M890P CX8, same-rack 2 nodes × 8 PPUs | 10 | 2 |
+| M890P CX8, same-rack 2 nodes × 8 PPUs | 14 | 2 |
 | 810E, 1 node × 16 PPUs | 37 | 4 |
 
 810E single-node coverage needs a compatibility check on the EIC pool: it is a
@@ -21,6 +21,10 @@ copy Cases also get at least 1200 seconds after exhausting the 300-second limit
 in the full hardware run: unidirectional CE and SM in both directions, and
 bidirectional CE in both directions. The two bidirectional SM Cases retain their
 300-second limit. The overrides leave the source snapshot and arguments intact.
+The two-node full selection also includes four functional Cases that run the
+`multinode` prefix with verification and `maxConcurrentPairs` set to 0, 1, 2,
+or 4. Their functional completion is checked without claiming the fixed
+single-operation performance-matrix coverage.
 
 ## Local validation
 
@@ -76,10 +80,10 @@ have the matching SDK; both MPI workers must also match the producer Open MPI
 packages. A mismatch fails worker setup before running any benchmark.
 
 Configure these **Actions secrets**, not Actions variables, so GitHub masks their
-values in step preambles: `SAILBANDWIDTH_NAS_CONTROLLER_MOUNT`,
-`SAILBANDWIDTH_NAS_WORKER_MOUNT`, and `SAILBANDWIDTH_NAS_SUBDIR`. The mounts must
-refer to the same storage, the named subdirectory must already exist, and the
-CPU staging runner must be able to create a run directory. The NAS root is isolated by the test workflow run ID
+values in step preambles: `SAILBANDWIDTH_NAS_CONTROLLER_MOUNT` and
+`SAILBANDWIDTH_NAS_WORKER_MOUNT`. The mounts must refer to the same storage. The
+workflow stores run data below their fixed `github/comm` subdirectory, which
+must already exist, and the CPU staging runner must be able to create a run directory. The NAS root is isolated by the test workflow run ID
 and attempt. Use **Re-run all jobs** to recover either workflow, not **Re-run
 failed jobs**. In particular, if a different release row failed, re-running only
 failed producer jobs might leave the successful Ubuntu 24.04 / HGGCRT 13 row
