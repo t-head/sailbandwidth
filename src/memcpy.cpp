@@ -21,7 +21,6 @@
 #include "verify_utils.h"
 #include "kernels.cuh"
 // #include "vector_types.h"
-#define WARMUP_COUNT 4
 #include <cassert>
 #include <sys/mman.h>
 
@@ -36,7 +35,7 @@ size_t MemcpyBuffer::getBufferSize() const {
 }
 
 // Derive a distinct non-zero source seed per buffer chunk to detect swapped/misrouted chunks.
-static unsigned int getChunkVerifySrcSeed(size_t chunkIndex) {
+unsigned int getChunkVerifySrcSeed(size_t chunkIndex) {
     unsigned int seed = VERIFY_SRC_SEED ^ static_cast<unsigned int>(chunkIndex * 0x9E3779B9u);
     if (seed == 0 || seed == VERIFY_DST_SEED) {
         seed ^= 0xA5A55A5Au;
@@ -80,40 +79,20 @@ void memsetPatternHelper(HGdeviceptr buffer, unsigned long long size, unsigned i
     HG_ASSERT(hgMemFree(d_pattern));
 }
 
-void memclearByWarpParity(HGdeviceptr buffer, unsigned long long size, bool clearOddWarpIndexed, std::shared_ptr<NodeHelper> nodeHelper) {
-    HG_ASSERT(memclearKernelByWarpParity(HG_STREAM_PER_THREAD, buffer, size, clearOddWarpIndexed));
-    HG_ASSERT(nodeHelper->streamSynchronizeWrapper(HG_STREAM_PER_THREAD));
-}
-
 void MemcpyInitiatorCE::memsetPattern(MemcpyDispatchInfo &info) const {
-    for (int i = 0; i < info.srcBuffers.size(); i++) {
-        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), info.nodeHelper);
-    }
+    initializeCopyEndpoints(info, ReportStage::Preparation);
 }
 
-// Reset destination buffers to VERIFY_DST_SEED after warmup so missed timed copies cannot pass verification.
 void MemcpyInitiatorCE::resetDstPattern(MemcpyDispatchInfo &info) const {
-    for (int i = 0; i < info.dstBuffers.size(); i++) {
-        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-    }
+    initializeCopyEndpoints(info, ReportStage::DestinationReset);
 }
 
 void MemcpyInitiatorSM::memsetPattern(MemcpyDispatchInfo &info) const {
-    for (int i = 0; i < info.srcBuffers.size(); i++) {
-        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], getChunkVerifySrcSeed(info.verifyChunkIndices[i]), info.nodeHelper);
-    }
+    initializeCopyEndpoints(info, ReportStage::Preparation);
 }
 
 void MemcpyInitiatorSM::resetDstPattern(MemcpyDispatchInfo &info) const {
-    for (int i = 0; i < info.dstBuffers.size(); i++) {
-        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], VERIFY_DST_SEED, info.nodeHelper);
-    }
+    initializeCopyEndpoints(info, ReportStage::DestinationReset);
 }
 
 void MemcpyInitiatorMulticastWrite::memsetPattern(MemcpyDispatchInfo &info) const {
@@ -132,14 +111,7 @@ void MemcpyInitiatorMulticastWrite::resetDstPattern(MemcpyDispatchInfo &info) co
 }
 
 void MemcpyInitiatorSMSplitWarp::memsetPattern(MemcpyDispatchInfo &info) const {
-    for (int i = 0; i < info.srcBuffers.size(); i++) {
-        HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
-        const unsigned int chunkSeed = getChunkVerifySrcSeed(info.verifyChunkIndices[i]);
-        memsetPatternHelper(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], chunkSeed, info.nodeHelper);
-        memsetPatternHelper(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], chunkSeed, info.nodeHelper);
-        memclearByWarpParity(info.dstBuffers[i]->getBuffer(), info.adjustedCopySizes[i], true /* clearOddWarpIndexed */, info.nodeHelper);
-        memclearByWarpParity(info.srcBuffers[i]->getBuffer(), info.adjustedCopySizes[i], false /* clearOddWarpIndexed */, info.nodeHelper);
-    }
+    initializeCopyEndpoints(info, ReportStage::Preparation);
 }
 
 void MemcpyInitiatorSMSplitWarp::resetDstPattern(MemcpyDispatchInfo &info) const {
@@ -177,50 +149,29 @@ enum VerifyTarget {
 // initSeed is that buffer's pre-fill pattern, used only for the failure report.
 void memcmpPatternHelper(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf, VerifyTarget target, unsigned long long size, unsigned int expectedSeed, unsigned int initSeed, CompareKernelFunc compareKernel, std::shared_ptr<NodeHelper> nodeHelper) {
     const MemcpyBuffer* verifiedBuf = (target == VERIFY_SRC) ? srcBuf : dstBuf;
+    // Legacy post-copy checks also use the physical owner, never the copy executor.
+    ASSERT(verifiedBuf->getMPIRank() < 0 || verifiedBuf->getMPIRank() == worldRank);
+    if (verifiedBuf->isDeviceBuffer()) HG_ASSERT(hgCtxSetCurrent(verifiedBuf->getPrimaryCtx()));
     HGdeviceptr buffer = verifiedBuf->getBuffer();
-    unsigned int* h_pattern;
-    HGdeviceptr d_pattern;
-    int h_errorFlag = 0;
-    HGdeviceptr d_errorFlag;
-    unsigned long long num_elements = size / sizeof(unsigned int);
-    unsigned long long num_pattern_elements = _2MiB / sizeof(unsigned int);
-
-    // Allocate 2MB of pattern
-    HG_ASSERT(hgMemHostAlloc((void**)&h_pattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
-    xorshift2MBPattern(h_pattern, expectedSeed);
-    HG_ASSERT(hgMemAlloc(&d_pattern, sizeof(char) * _2MiB));
-    HG_ASSERT(hgMemcpyAsync(d_pattern, (HGdeviceptr)h_pattern, sizeof(char) * _2MiB, HG_STREAM_PER_THREAD));
-
-    // setup error flag
-    HG_ASSERT(hgMemAlloc(&d_errorFlag, sizeof(int)));
-    HG_ASSERT(hgMemcpyAsync(d_errorFlag, (HGdeviceptr)&h_errorFlag, sizeof(int), HG_STREAM_PER_THREAD));
-
-    // Optional SAILBW_VERIFY fault injection.
-    verifyInjectFaultIfRequested(buffer, size, verifyLinkId(srcBuf), verifyLinkId(dstBuf), nodeHelper);
-
-    // launch kernel to compare
-    HG_ASSERT(compareKernel(HG_STREAM_PER_THREAD, buffer, d_pattern, num_elements, num_pattern_elements, d_errorFlag));
-    HG_ASSERT(nodeHelper->streamSynchronizeWrapper(HG_STREAM_PER_THREAD));
-    HG_ASSERT(hgMemcpyAsync((HGdeviceptr)&h_errorFlag, d_errorFlag, sizeof(int), HG_STREAM_PER_THREAD));
-    HG_ASSERT(nodeHelper->streamSynchronizeWrapper(HG_STREAM_PER_THREAD));
-
-    HG_ASSERT(hgMemFree(d_errorFlag));
-    HG_ASSERT(hgMemFree(d_pattern));
-
+    const auto num_elements = size / sizeof(unsigned int);
+    const auto num_pattern_elements = _2MiB / sizeof(unsigned int);
+    std::vector<unsigned int> pattern(num_pattern_elements);
+    xorshift2MBPattern(pattern.data(), expectedSeed);
+    verifyInjectFaultIfRequested(buffer, size, verifyLinkId(srcBuf), verifyLinkId(dstBuf),
+                                 nodeHelper, !verifiedBuf->isDeviceBuffer());
+    const bool h_errorFlag = verifyEndpointMismatch(verifiedBuf, num_elements, pattern.data(),
+                                                   num_pattern_elements, nodeHelper, compareKernel);
     if (h_errorFlag != 0) {
         // Regenerate the verified buffer's pre-fill pattern for the report; split-warp buffers were
         // half-cleared by warp parity, so no per-word init pattern exists for them.
-        unsigned int* h_initPattern = nullptr;
+        std::vector<unsigned int> marker;
         if (initSeed != expectedSeed) {
-            HG_ASSERT(hgMemHostAlloc((void**)&h_initPattern, sizeof(char) * _2MiB, HG_MEMHOSTALLOC_PORTABLE));
-            xorshift2MBPattern(h_initPattern, initSeed);
+            marker.resize(num_pattern_elements);
+            xorshift2MBPattern(marker.data(), initSeed);
         }
-        verifyReportFailure(srcBuf, dstBuf, verifiedBuf, h_pattern, h_initPattern, num_elements, num_pattern_elements);
-        if (h_initPattern != nullptr) {
-            HG_ASSERT(hgMemFreeHost((void*)h_initPattern));
-        }
+        verifyReportFailure(srcBuf, dstBuf, verifiedBuf, pattern.data(), marker.empty() ? nullptr : marker.data(),
+                            num_elements, num_pattern_elements);
     }
-    HG_ASSERT(hgMemFreeHost((void*)h_pattern));
     ASSERT(h_errorFlag == 0);
 }
 
@@ -517,6 +468,10 @@ void MemcpyDispatchInfo::initInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
             HG_ASSERT(hgEventCreate(&die1StartFlags[i], HG_EVENT_DEFAULT));
             HG_ASSERT(hgEventCreate(&die1StopFlags[i], HG_EVENT_DEFAULT));
             
+            if (gSettings.dieId >= 0) {
+                const int ring = gSettings.dieId ? PPU_DIE1_DMA_RING_ID_BASE : PPU_DIE0_DMA_RING_ID_BASE;
+                HG_ASSERT(EitTableProvider::setStreamToRingId(die0streams[i], ring));
+            }
             // bind streams to special vpipe id
             if (icnReadConfig.enableVpipeIdReadOptimize && isRead && !gSettings.disableVm) {
                 int linkIdx = i % PPU_ICN_LINK_PER_DIE();
@@ -543,7 +498,7 @@ void MemcpyDispatchInfo::initInfo(const std::shared_ptr<MemcpyInitiator>& memcpy
 
             // single stream binds to special vpipe id
             if(icnReadConfig.useSingleLinkForIcnRead && sm >= 89 && !gSettings.disableVm) {
-                int linkIdx = GET_ICN_LINK_NUMBER();
+                int linkIdx = icnReadConfig.diagnosticLink >= 0 ? icnReadConfig.diagnosticLink : GET_ICN_LINK_NUMBER();
                 // bind to special ring buffer
                 if (linkIdx <= PPU_ICN_LINK_PER_DIE()-1) {
                     HG_ASSERT(EitTableProvider::setStreamToRingId(mainstreams[i], PPU_DIE0_DMA_RING_ID_BASE)); // DIE0 ring
@@ -732,7 +687,7 @@ void NodeHelperSingle::streamBlockerRelease() {
 
 void NodeHelperSingle::streamBlockerBlock(HGstream mainstream, HGstream die0stream, HGstream die1stream) {
     // start the spin kernel on the stream
-    HG_ASSERT(spinKernel(blockingVarHost, mainstream, die0stream, die1stream));
+    HG_ASSERT(spinKernel(blockingVarHost, mainstream, die0stream, gSettings.isSingleDie ? nullptr : die1stream));
 }
 
 double MemcpyOperation::doMemcpy(const std::vector<const MemcpyBuffer*> &srcBuffers, const std::vector<const MemcpyBuffer*> &dstBuffers) {
@@ -797,7 +752,13 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
     HG_ASSERT(hgEventCreate(&totalEnd, HG_EVENT_DEFAULT));
 
     auto *pairHandler = nodeHelper->getPairSampleHandler();
-    const bool verifyPairWarmup = pairHandler && !gSettings.skipVerification;
+    const bool checkpoints = !pairHandler && !gSettings.skipVerification && info.p2pType != MULTI_CAST &&
+                             (gSettings.verifyStages || requireStageChecks);
+    const auto layout = checkpoints ? memcpyInitiator->verificationLayout() : VerificationLayout::Copy;
+    const auto initialSizes = checkpoints && layout == VerificationLayout::Copy
+        ? info.adjustedCopySizes : std::vector<size_t>{};
+    const bool warmup = gSettings.warmupCount != 0;
+    const bool verifyPairWarmup = pairHandler && !gSettings.skipVerification && warmup;
     const bool usesTotalBandwidth = bandwidthValue == BandwidthValue::TOTAL_BW ||
                                     bandwidthValue == BandwidthValue::PAIR_TOTAL_BW;
     if (bandwidthValue == BandwidthValue::PAIR_TOTAL_BW) {
@@ -815,20 +776,22 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
         } else {
             nodeHelper->streamBlockerReset();
             memcpyInitiator->memsetPattern(info);
+            if (checkpoints) verifyCopyCheckpoint(info, layout, ReportStage::Preparation, sampleIndex + 1);
         }
         auto enqueueCopyStartWait = [&](size_t i) {
             if (usesCeDieStreams) nodeHelper->streamBlockerBlock(nullptr, info.die0streams[i], info.die1streams[i]);
             else nodeHelper->streamBlockerBlock(info.mainstreams[i], nullptr, nullptr);
         };
-        for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
+        for (size_t i = 0; warmup && i < info.srcBuffers.size(); ++i) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
             MemcpyDescriptor desc(info.dstBuffers[i], info.srcBuffers[i],
                                   usesCeDieStreams ? nullptr : info.mainstreams[i],
                                   usesCeDieStreams ? info.die0streams[i] : nullptr,
                                   usesCeDieStreams ? info.die1streams[i] : nullptr,
-                                  info.srcBuffers[i]->getBufferSize(), WARMUP_COUNT, info.icnReadConfig);
+                                  info.srcBuffers[i]->getBufferSize(), gSettings.warmupCount, info.icnReadConfig);
             const size_t warmupBytes = memcpyInitiator->memcpyFunc(desc, nullptr);
-            if (pairHandler) ASSERT(warmupBytes == info.adjustedCopySizes[i]);
+            if (pairHandler || (checkpoints && layout == VerificationLayout::Copy))
+                ASSERT(warmupBytes == info.adjustedCopySizes[i]);
         }
 
         // A warmup already writes the expected payload. Verify it and restore the
@@ -856,8 +819,12 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
             nodeHelper->synchronizeProcess();
 
             if (!gSettings.skipVerification) {
+                if (checkpoints && warmup) verifyCopyCheckpoint(info, layout, ReportStage::Warmup, sampleIndex + 1);
                 memcpyInitiator->resetDstPattern(info);
                 nodeHelper->synchronizeProcess();
+                if (checkpoints && layout != VerificationLayout::ReadOnly) {
+                    verifyCopyCheckpoint(info, layout, ReportStage::DestinationReset, sampleIndex + 1);
+                }
             }
 
             for (size_t i = 0; i < info.srcBuffers.size(); ++i) {
@@ -943,7 +910,20 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
         }
         nodeHelper->synchronizeProcess();
 
-        if (!pairHandler && !gSettings.skipVerification) memcpyInitiator->memcmpPattern(info);
+        if (!pairHandler && !gSettings.skipVerification) {
+#ifdef MULTINODE
+            if (!info.allSrcBuffers.empty() && !checkpoints) {
+                verifyCopyCheckpoint(info, layout, ReportStage::Data, sampleIndex + 1);
+            } else
+#endif
+            if (checkpoints && layout == VerificationLayout::Copy) {
+                ASSERT(info.adjustedCopySizes == initialSizes);
+                verifyCopyCheckpoint(info, layout, ReportStage::PostCopy, sampleIndex + 1);
+            } else {
+                // Generated read masks and write patterns retain their native checkers.
+                memcpyInitiator->memcmpPattern(info);
+            }
+        }
         for (int i = 0; i < info.verificationBuffers.size(); i++) {
             HG_ASSERT(hgCtxSetCurrent(info.contexts[i]));
             HG_ASSERT(hgMemFree(info.verificationBuffers[i]));
@@ -1213,9 +1193,39 @@ MemPtrChaseOperation::MemPtrChaseOperation(unsigned long long loopCount) : loopC
     smCount = prop.multiProcessorCount;
 }
 
+// A read-only latency probe has no destination payload. Compare the prepared
+// links, never follow an unchecked pointer or expose addresses in the report.
+static void checkLatencyChain(const MemcpyBuffer& buffer, int reader, const char* stage) {
+    const auto count = buffer.getBufferSize() / sizeof(LatencyNode);
+    ASSERT(count > 0);
+    const auto* nodes = reinterpret_cast<const LatencyNode*>(buffer.getBuffer());
+    std::vector<LatencyNode> snapshot;
+    if (buffer.isDeviceBuffer()) {
+        snapshot.resize(count);
+        HGcontext previous = nullptr;
+        HG_ASSERT(hgCtxGetCurrent(&previous));
+        HG_ASSERT(hgCtxSetCurrent(buffer.getPrimaryCtx()));
+        HG_ASSERT(hgMemcpyDtoH(snapshot.data(), buffer.getBuffer(), count * sizeof(LatencyNode)));
+        HG_ASSERT(hgCtxSetCurrent(previous));
+        nodes = snapshot.data();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto next = (i + strideLen) % count;
+        const auto* expected = reinterpret_cast<const LatencyNode*>(buffer.getBuffer() + next * sizeof(LatencyNode));
+        if (nodes[i].next != expected) {
+            throw std::string("Latency chain verification failed at ") + stage + ", reader=" +
+                  std::to_string(reader) + ", buffer=" + buffer.getBufferString() + ", node=" +
+                  std::to_string(i) + ", expected next index=" + std::to_string(next);
+        }
+    }
+}
+
 double MemPtrChaseOperation::doPtrChase(const int srcId, const MemcpyBuffer &peerBuffer, PtrChasingKernel kernel) {
-    double lat = 0.0;
-    lat = latencyPtrChaseKernel(srcId, (void*)peerBuffer.getBuffer(), peerBuffer.getBufferSize(), latencyMemAccessCnt, smCount, kernel);
+    const bool check = gSettings.verifyStages && kernel == launchPtrChasingKernelSM;
+    if (check) checkLatencyChain(peerBuffer, srcId, "preparation");
+    const double lat = latencyPtrChaseKernel(srcId, (void*)peerBuffer.getBuffer(), peerBuffer.getBufferSize(),
+                                             latencyMemAccessCnt, smCount, kernel);
+    if (check) checkLatencyChain(peerBuffer, srcId, "post-read");
     return lat;
 }
 

@@ -438,7 +438,12 @@ MemcpyDispatchInfo NodeHelperMulti::dispatchMemcpy(const std::vector<const Memcp
         rankOfFirstMemcpy = ranksUnfiltered[0];
     }
 
-    return MemcpyDispatchInfo(p2pType, gSettings.isSingleDie, contexts, srcNodes, dstNodes, ranksUnfiltered, verifyChunkIndices);
+    MemcpyDispatchInfo info(p2pType, gSettings.isSingleDie, contexts, srcNodes, dstNodes, ranksUnfiltered, verifyChunkIndices);
+    // Aggregate owners may have no local execution streams.
+    info.allSrcBuffers = srcNodesUnfiltered;
+    info.allDstBuffers = dstNodesUnfiltered;
+    info.isPeerRead = ctxPreference == PREFER_DST_CONTEXT;
+    return info;
 }
 
 double NodeHelperMulti::calculateTotalBandwidth(double totalTime, double totalSize, size_t loopCount) {

@@ -24,12 +24,14 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <set>
 #ifdef MULTINODE
 #include "multinode_memcpy.h"
 #include "multinode_pairs/pair_sample.h"
 #endif
 
 #include "environment.h"
+#include "debug_options.h"
 #include "hggc_version_check.h"
 #include "inline_common.h"
 #include "json_output.h"
@@ -140,6 +142,12 @@ std::vector<Testcase*> createNodeTestcases() {
         });
     }
 #endif
+    // Append only, preserving existing numeric IDs in both build modes.
+    appendConcurrentCopyDiagnostics(tests);
+    std::set<unsigned int> ids;
+    for (size_t i = 0; i < tests.size(); ++i) {
+        ASSERT(ids.insert(tests[i]->listId(i)).second);
+    }
     return tests;
 }
 
@@ -163,8 +171,12 @@ Testcase* findTestcase(std::vector<Testcase*> &testcases, std::string id) {
         }
     } else {
         // ID is index
-        if (index < 0 || index >= static_cast<long>(testcases.size())) throw "Testcase index " + id + " out of bound!";
-        return testcases.at(index);
+        if (index >= 0 && index <= INT_MAX) {
+            for (size_t i = 0; i < testcases.size(); ++i) {
+                if (testcases[i]->listId(i) == static_cast<unsigned int>(index)) return testcases[i];
+            }
+        }
+        throw "Testcase index " + id + " out of bound!";
     }
 }
 
@@ -172,6 +184,7 @@ Testcase* findTestcase(std::vector<Testcase*> &testcases, std::string id) {
 static bool testcaseKeyUsesPpuPairSelection(const std::string &k) {
     if (k == "device_to_device_latency_sm" || k == "device_to_device_latency_tma") return true;
     static const char *const prefixes[] = {
+        "debug_two_ppu_",
         "device_to_device_memcpy_",
         "device_to_device_bidirectional_memcpy_",
         "multinode_device_to_device_memcpy_",
@@ -202,10 +215,11 @@ static bool selectedTestcasesIncludePpuPairRelevant(std::vector<Testcase *> &tes
 std::vector<std::string> expandTestcases(std::vector<Testcase*> &testcases, std::vector<std::string> prefixes) {
     std::vector<std::string> testcasesToRun;
     for (auto testcase : testcases) {
-         auto it = find_if(prefixes.begin(), prefixes.end(), [&testcase](std::string prefix) {return testcase->testKey().compare(0, prefix.size(), prefix) == 0;});
-            if (it != prefixes.end()) {
-                testcasesToRun.push_back(testcase->testKey());
-            }
+        const auto match = [testcase](const std::string& prefix) {
+            if (testcase->diagnosticOnly() && prefix.rfind("debug", 0) != 0) return false;
+            return testcase->testKey().compare(0, prefix.size(), prefix) == 0;
+        };
+        if (std::any_of(prefixes.begin(), prefixes.end(), match)) testcasesToRun.push_back(testcase->testKey());
     }
     return testcasesToRun;
 }
@@ -234,7 +248,9 @@ static SmCopyTargets findSmCopyTargets(std::vector<Testcase*> &testcases, const 
         }
     };
     if (ids.empty()) {
-        for (auto *test : testcases) include(test);
+        for (auto *test : testcases) {
+            if (!test->diagnosticOnly()) include(test);
+        }
     } else {
         for (const auto &id : ids) {
             try {
@@ -275,7 +291,7 @@ static bool validateSmCopyDeviceLimits(const SmCopyTargets &targets) {
     return false;
 }
 
-enum class TestcaseOutcome { Complete, Failed, StopSuite };
+enum class TestcaseOutcome { Complete, Waived, Failed, StopSuite };
 
 TestcaseOutcome runTestcase(std::vector<Testcase*> &testcases, const std::string &testcaseID) {
     Testcase* test{nullptr};
@@ -295,7 +311,7 @@ TestcaseOutcome runTestcase(std::vector<Testcase*> &testcases, const std::string
         auto filterResult = test->filter();
         if (!filterResult) {
             output->addTestcase(test->testKey(), SBW_WAIVED, filterResult.reason);
-            return TestcaseOutcome::Complete;
+            return TestcaseOutcome::Waived;
         }
 
         output->addTestcase(test->testKey(), SBW_RUNNING);
@@ -483,6 +499,9 @@ int main(int argc, char **argv) {
     program.add_argument("-s", "--skipVerification")
         .help("Skip post-copy data verification. For multinode pairs, also skip preparation, warmup and destination reset checks.")
         .store_into(gSettings.skipVerification);
+    program.add_argument("--verifyStages")
+        .help("Check prepared buffers, warmup and reset outside timed copies; multinode pairs already do this")
+        .store_into(gSettings.verifyStages);
     program.add_argument("-d", "--disableAffinity").help("Disable automatic CPU affinity control")
         .store_into(gSettings.disableAffinity);
     program.add_argument("-i", "--testSamples")
@@ -493,6 +512,7 @@ int main(int argc, char **argv) {
     program.add_argument("--nBlocks").help("Block count for SM bulk/striding copy and pointer-chase tests [default: -1, automatic]").store_into(gSettings.nBlocks);
     program.add_argument("--nThreads").help("Threads per block for SM copies. Explicit bulk geometry requires a multiple of 32 [default: -1, automatic]").store_into(gSettings.nThreads);
     program.add_argument("--displayUR").help("Show utilization ratio matrices in D2D Tests").store_into(gSettings.displayUR);
+    debug::registerOptions(program);
     program.add_argument("--enableSplitSizeReadOptimize").help("Split single-node and multinode CE reads [true|false, default: true]")
         .default_value(gSettings.enableSplitSizeReadOptimize)
         .nargs(argparse::nargs_pattern::optional)
@@ -583,9 +603,20 @@ int main(int argc, char **argv) {
     }
 
 #ifdef MULTINODE
-    int debugEnabled = gSettings.checkUtilizationThreshold ? 1 : 0;
-    ASSERT(MPI_Allreduce(MPI_IN_PLACE, &debugEnabled, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
-    gSettings.checkUtilizationThreshold = debugEnabled != 0;
+    // Include the mode and its negation in the existing settings exchange.
+    // A mismatch could otherwise strand one rank at a checkpoint.
+    const int mode = (gSettings.verifyStages ? 1 : 0) | (gSettings.skipVerification ? 2 : 0);
+    // Avoid negating unvalidated signed input.
+    long long warmup = gSettings.warmupCount, rounds = gSettings.stressRounds;
+    long long debugSettings[] = {gSettings.checkUtilizationThreshold ? 1 : 0, mode, -mode,
+                                 warmup, -warmup, rounds, -rounds};
+    ASSERT(MPI_Allreduce(MPI_IN_PLACE, debugSettings, 7, MPI_LONG_LONG_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+    if (debugSettings[1] != -debugSettings[2] || debugSettings[3] != -debugSettings[4] ||
+        debugSettings[5] != -debugSettings[6]) {
+        if (shouldOutput) output->recordError("All MPI ranks must use the same verification, warmup and round settings");
+        return 1;
+    }
+    gSettings.checkUtilizationThreshold = debugSettings[0] != 0;
 #endif
     gSettings.checkUtilizationThreshold = gSettings.checkUtilizationThreshold && gSettings.outputFormat == "text";
     gSettings.displayUR = gSettings.displayUR || gSettings.checkUtilizationThreshold;
@@ -620,6 +651,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (gSettings.skipVerification && gSettings.verifyStages) {
+        if (shouldOutput) output->recordError("--verifyStages cannot be used with --skipVerification");
+        return 1;
+    }
     if (bufferSizeArg <= 0 || averageLoopCountArg <= 0 || loopCountArg <= 0) {
         if (shouldOutput) output->recordError("bufferSize, testSamples and loopCount must be greater than 0");
         return 1;
@@ -696,6 +731,24 @@ int main(int argc, char **argv) {
         }
     }
 
+    std::vector<std::string> selectedKeys;
+    for (const auto& id : testcasesToRun) {
+        try {
+            auto* test = findTestcase(testcases, id);
+            selectedKeys.push_back(test->testKey());
+        } catch (const std::string&) {
+            // Keep the existing diagnostic for unknown selectors in runTestcase().
+        }
+    }
+    const auto optionError = debug::validateOptions(program, selectedKeys);
+    if (!optionError.empty()) {
+        if (shouldOutput) output->recordError(optionError);
+        return 1;
+    }
+    if (gSettings.selectsDevices() && gSettings.testLocalCopy) {
+        if (shouldOutput) output->recordError("Device filters cannot be combined with --testLocalCopy");
+        return 1;
+    }
     const auto smCopyTargets = findSmCopyTargets(testcases, testcasesToRun);
     if (smCopyTargets.singleNode || smCopyTargets.multinode) {
         if (!gSettings.useNormalCopy && gSettings.nThreads % WARP_SIZE != 0) {
@@ -892,6 +945,11 @@ int main(int argc, char **argv) {
     }
 
     sm = getDeviceCompCap();
+    const auto debugError = debug::validateDevices(selectedKeys);
+    if (!debugError.empty()) {
+        if (shouldOutput) output->recordError(debugError);
+        return 1;
+    }
 
     if (hasPpuPair() && !selectedTestcasesIncludePpuPairRelevant(testcases, testcasesToRun)) {
         std::string warning = "NOTE: --pair is set but none of the selected testcases are device-to-device tests that use the "
@@ -908,37 +966,55 @@ int main(int argc, char **argv) {
     int failed = 0;
     bool stopRemainingTestcases = false;
     if (testcasesToRun.empty()) {
-        for (auto *testcase : testcases) testcasesToRun.push_back(testcase->testKey());
+        for (auto *testcase : testcases) {
+            if (!testcase->diagnosticOnly()) testcasesToRun.push_back(testcase->testKey());
+        }
     }
-    // Suppress the separator before the first testcase.
-    bool firstTestcase = true;
-    for (const auto &id : testcasesToRun) {
-        if (gSettings.checkUtilizationThreshold && !firstTestcase) {
-            int matrixColumns = deviceCount;
-            try {
-                Testcase *test = findTestcase(testcases, id);
-                if (!isSingleNodeTestcase(test)) matrixColumns = worldSize;
-            } catch (const std::string &) {
-                // Keep the single-node width when the selector is invalid.
-            }
-            OUTPUT << std::string(2 + 10 * matrixColumns, '-') << std::endl;
+    for (uint64_t round = 1; gSettings.stressRounds == 0 || round <= static_cast<uint64_t>(gSettings.stressRounds); ++round) {
+        int ran = 0;
+        if (gSettings.stressRounds != 1) {
+            gSettings.stressRound = round;
+            Testcase::clearPerformanceCache();
+            OUTPUT << "Stress round " << round << std::endl;
         }
-        firstTestcase = false;
-        if (stopRemainingTestcases) {
-            if (shouldOutput) {
-                std::string name = id;
+        // Suppress the separator before the first testcase.
+        bool firstTestcase = true;
+        for (const auto &id : testcasesToRun) {
+            if (gSettings.checkUtilizationThreshold && !firstTestcase) {
+                int matrixColumns = deviceCount;
                 try {
-                    name = findTestcase(testcases, id)->testKey();
+                    Testcase *test = findTestcase(testcases, id);
+                    if (!isSingleNodeTestcase(test)) matrixColumns = worldSize;
                 } catch (const std::string &) {
-                    // Keep the selector when it has no registered testcase.
+                    // Keep the single-node width when the selector is invalid.
                 }
-                output->addTestcase(name, SBW_SKIPPED, "Stopped after a pair testcase failure");
+                OUTPUT << std::string(2 + 10 * matrixColumns, '-') << std::endl;
             }
-            continue;
+            firstTestcase = false;
+            if (stopRemainingTestcases) {
+                if (shouldOutput) {
+                    std::string name = id;
+                    try {
+                        name = findTestcase(testcases, id)->testKey();
+                    } catch (const std::string &) {
+                        // Keep the selector when it has no registered testcase.
+                    }
+                    output->addTestcase(name, SBW_SKIPPED, "Stopped after a pair testcase failure");
+                }
+                continue;
+            }
+            const auto outcome = runTestcase(testcases, id);
+            failed |= outcome == TestcaseOutcome::Failed || outcome == TestcaseOutcome::StopSuite;
+            ran |= outcome == TestcaseOutcome::Complete;
+            stopRemainingTestcases = outcome == TestcaseOutcome::StopSuite;
         }
-        const auto outcome = runTestcase(testcases, id);
-        failed |= outcome != TestcaseOutcome::Complete;
-        stopRemainingTestcases = outcome == TestcaseOutcome::StopSuite;
+
+        if (gSettings.stressRounds == 1) break;
+#ifdef MULTINODE
+        ASSERT(MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+        ASSERT(MPI_Bcast(&ran, 1, MPI_INT, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
+#endif
+        if (failed || !ran) break;
     }
 
     output->print();

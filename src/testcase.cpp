@@ -95,20 +95,10 @@ template void Testcase::latencyHelper<struct TMALatencyNode>(const MemcpyBuffer 
 
 void Testcase::forEachAllToOneBufferPairing(unsigned long long size, MemcpyOperation &memcpyInstance, bool isAllToOne, allToOneOneToAllCallback callback) {
     const bool isNonVmBuffer = memcpyInstance.getP2PType() == P2PType::SM || gSettings.disableVm;
-    std::vector<unsigned long long> splitSizes = {size};
-    if (memcpyInstance.getP2PType() == P2PType::CE && memcpyInstance.ctxPreference == PREFER_DST_CONTEXT) {
-        int splitCount = 1;
-        if (deviceCount >= 2 && isReadCeSplitEnabled(false, true)) {
-            std::vector<int> deviceIds(deviceCount);
-            std::vector<int> remoteTypes(deviceCount);
-            for (int deviceId = 0; deviceId < deviceCount; ++deviceId) {
-                deviceIds[deviceId] = deviceId;
-                remoteTypes[deviceId] = static_cast<int>(detectIcnRemoteType(deviceId));
-            }
-            splitCount = getReadCeSplitCount(false, remoteTypes, deviceIds, "devices", true);
-        }
-        splitSizes = splitReadSize(size, splitCount);
-    }
+    std::vector<int> endpoints;
+    for (int i = 0; i < deviceCount; ++i) endpoints.push_back(i);
+    const bool ceRead = memcpyInstance.getP2PType() == P2PType::CE && memcpyInstance.ctxPreference == PREFER_DST_CONTEXT;
+    const auto splitSizes = aggregateCopySizes(size, ceRead, endpoints);
     if (splitSizes.empty()) return;
 
     std::vector<std::vector<MemcpyBuffer*>> allBuffersPreallocated(deviceCount);
@@ -127,7 +117,9 @@ void Testcase::forEachAllToOneBufferPairing(unsigned long long size, MemcpyOpera
         std::vector<const MemcpyBuffer*> allBuffers;
 
         for (int allDeviceId = 0; allDeviceId < deviceCount; allDeviceId++) {
-            if (allDeviceId == oneDeviceId) {
+            const int initiator = isAllToOne ? allDeviceId : oneDeviceId;
+            const int peer = isAllToOne ? oneDeviceId : allDeviceId;
+            if (allDeviceId == oneDeviceId || !gSettings.includesTransfer(initiator, peer)) {
                 continue;
             }
 

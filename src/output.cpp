@@ -82,7 +82,7 @@ void Output::listTestcases(const std::vector<Testcase*> &testcases) {
     OUTPUT << "Index, Name:\n\tDescription\n";
     OUTPUT << "=======================\n";
     for (size_t i = 0; i < numTestcases; i++) {
-        OUTPUT << i << ", " << testcases[i]->testKey() << ":\n" << testcases[i]->testDesc() << "\n\n";
+        OUTPUT << testcases[i]->listId(i) << ", " << testcases[i]->testKey() << ":\n" << testcases[i]->testDesc() << "\n\n";
     }
 }
 

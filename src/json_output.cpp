@@ -111,6 +111,7 @@ void JsonOutput::addTestcaseResults(const PeerValueMatrix<double> &matrix, const
 void JsonOutput::addTestcase(const std::string &name, const std::string &status, const std::string &msg) {
     Json::Value testcase;
     testcase[SBW_TESTCASE_NAME] = name;
+    if (gSettings.stressRounds != 1) testcase["stress_round"] = static_cast<Json::UInt64>(gSettings.stressRound);
     testcase[SBW_STATUS] = status;
     if (!msg.empty()) testcase[status == SBW_WAIVED ? "waiver_reason" : "message"] = msg;
     m_root[SBW_TITLE][SBW_TESTCASES].append(testcase);
@@ -241,7 +242,7 @@ void JsonOutput::printHelp(const std::string& help) {
 void JsonOutput::listTestcases(const std::vector<Testcase*>& testcases) {
     for (size_t i = 0; i < testcases.size(); ++i) {
         Json::Value entry;
-        entry["index"] = static_cast<unsigned int>(i);
+        entry["index"] = testcases[i]->listId(static_cast<unsigned int>(i));
         entry["name"] = testcases[i]->testKey();
         entry["description"] = testcases[i]->testDesc();
         m_root[SBW_TITLE]["available_testcases"].append(entry);

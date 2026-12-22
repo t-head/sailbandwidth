@@ -181,6 +181,75 @@ results depend on the machine configuration, the link topology and the SAIL SDK 
 line is the sum of the matrix elements; because each pair is measured one at a time, it does not
 represent the machine's simultaneous aggregate throughput.
 
+### Single- and two-PPU diagnostics
+
+Use an explicit name, numeric ID or a prefix starting with `debug`. These cases are excluded
+from the default suite. Existing benchmark indices are unchanged. Diagnostic IDs are reserved
+separately and are identical in the single-process and MPI builds. Prefer names for automation.
+
+| Name pattern (replace the suffix with `ce` or `sm`) | Physical resources | IDs |
+|---|---|---|
+| `debug_single_ppu_all_to_one_{read,write}_{ce,sm}` | One visible PPU, local copies only | 10000, 10001, 10004, 10005 |
+| `debug_single_ppu_one_to_all_{read,write}_{ce,sm}` | One visible PPU, local copies only | 10002, 10003, 10006, 10007 |
+| `debug_two_ppu_all_to_one_{read,write}_{ce,sm}` | Two peer-accessible PPUs | 10100, 10101, 10104, 10105 |
+| `debug_two_ppu_one_to_all_{read,write}_{ce,sm}` | Two peer-accessible PPUs | 10102, 10103, 10106, 10107 |
+| `debug_two_ppu_link_scan_ce` | One CE peer read per requested link, link by initiator | 10200 |
+| `debug_two_ppu_link_spread_ce` | Concurrent peer reads with vpipe hints spread across each die | 10201 |
+
+These are **single-process** diagnostics. For two PPUs, expose exactly two devices or select
+two visible devices with `--pair`. Link cases require compatible VM, dual-die, vpipe and runtime
+support. A link hint is a request. Validate the actual path with hardware counters.
+
+```sh
+HGGC_VISIBLE_DEVICES=0 ./build/sailbandwidth -t debug_single_ppu_all_to_one_write_sm --simulateCards 8 -b 64
+HGGC_VISIBLE_DEVICES=0,1 ./build/sailbandwidth -t debug_two_ppu_all_to_one_read_ce --simulateCards 4 -b 64
+HGGC_VISIBLE_DEVICES=0,1 ./build/sailbandwidth -p debug_two_ppu_link_ --srcDevices 0
+```
+
+`--simulateCards 2|4|8` (default 8) models **one center group at a time**, with 1, 3 or 7 logical
+peers. Alternatively, `--congestionStreams N` requests 1–32 peer lanes. A lane has a source and
+destination of `-b` MiB each. CE reads follow the real aggregate split policy, so seven lanes can
+become 28 independent copy descriptors. Each descriptor gets a separate pattern and buffers.
+The result is aggregate GB/s over a common interval. Verification is staged unless skipped.
+
+| Group | Initiator | Payload in a read | Payload in a write |
+|---|---|---|---|
+| `all_to_one` | Logical peers | Center to peers | Peers to center |
+| `one_to_all` | Center | Peers to center | Center to peers |
+
+In the simulation matrix the row identifies the **center**, the column the other physical
+device. A single-PPU run has only one local cell. Two-PPU runs alternate the center unless
+filtered. For a single group with center 0, use `--dstDevices 0` for `all_to_one` and
+`--srcDevices 0` for `one_to_all`. The same selectors apply to real aggregate cases.
+
+Matching logical bytes, order and split counts does not reproduce independent peer engines,
+physical links, switching contention or the wall time of a full sweep. With one PPU, both
+roles share the same device and there is no ICN traffic. With two PPUs, all logical peers
+share one physical peer. Some logical layouts collapse to identical physical copies.
+Compare actual split counts and adjusted byte counts before treating the offered workloads
+as comparable. Use `-v` to see the effective payload and checkpoint counts.
+
+At 512 MiB per lane, seven lanes require 7 GiB of payload memory locally or 3.5 GiB per
+physical endpoint in the peer layout. VM auxiliary backing, alignment and the runtime need
+additional memory. Preflight estimates cannot reserve memory. Failures identify the zero-based
+lane and split. Fault injection by endpoint matches all lanes on that direction.
+
+### Diagnostic controls
+
+| Option | Scope |
+|---|---|
+| `--warmupCount N` | Warmup repetitions per sample (default 4). Zero omits warmup and its check. |
+| `--stressTest N` | Repeat the suite (default 1), clearing the performance cache between rounds. Zero runs until failure in text mode with explicit tests and verification. No repeated perf output. |
+| `--srcDevices 0,1` / `--dstDevices 2,3` | Single-process D2D and aggregate initiator / peer ordinals, including simulations. Reads reverse the payload direction. Mutually exclusive with `--pair`. |
+| `--dieId N` | Use -1 for both dies, 0 or 1 for one die. Select one die on supported SM 89 copy paths or steer a peer CE stream to its ring. |
+| `--cuMask 0x...` | Explicit nonzero SM dispatch mask on the supported layout (bits 0–19 and 32–51). Do not combine with die selection. |
+| `--ldCachePolicy` / `--stCachePolicy` | Local load / store policy for bulk SM copies, default `volatile`. Use the applicable local side for a peer transfer. |
+| `--rmtCachePolicy` / `--routeMode` | Bulk SM peer-side cache and routing policy (defaults `volatile` and `pa`). See `--help` for valid values. |
+
+Use die, CU and cache controls on explicitly selected single-process copy tests. Do not combine
+them with incompatible paths such as a peer route on a local copy. Hardware policy hints may
+change throughput. Keep the complete settings when comparing runs.
+
 ### PPU tuning options
 
 The following are the most commonly used options controlling PPU-specific copy behavior:
@@ -194,37 +263,58 @@ The following are the most commonly used options controlling PPU-specific copy b
 
 Set both dimensions to customize SM copies. If either is `-1`, both are chosen automatically.
 
+### Optional stage checks
+
+Select `--verifyStages` for additional checkpoints in regular tests. Simulation cases use them automatically. It is incompatible with `--skipVerification`.
+It adds work outside the timing interval and can change cache state and total runtime. Use the
+same mode for comparisons. Ordinary copies retain post-copy verification by default.
+
+| Path | Additional observations |
+|---|---|
+| CE/SM copies, including host transfers, local copies, bidirectional and aggregate transfers | Check prepared endpoints, verify warmup, check the reset before timing, and check both endpoints after the timed copies. Split-warp preparation accounts for the cleared half of each buffer. |
+| Multinode SM aggregates | Check each buffer on its owner, including a central rank with no execution stream. All ranks finish the checkpoint together. Rank 0 reports failures before the job terminates. |
+| Multinode CE/SM pairs | Already use staged verification by default. No extra checks are inserted. |
+| Device-local SM read or write | Check the indexed read input or the write destination marker before timing. Retain the native timed-read mask and final-write pattern checks. |
+| SM pointer chasing | Check the chain layout before and after the probe. This cannot verify every timed load. |
+
+For example, run `./build/sailbandwidth -t all_to_one_read_ce --verifyStages -v` to see copy checkpoints. A failure identifies
+the first failing checkpoint. Preparation itself may access a peer. The stage does not identify
+the physical cause. A cached result does not perform another transfer. Capability filters still apply.
+
 ### Data verification and fault injection
 
 By default, each sample verifies the final buffer contents after its copy iterations.
 Use `--skipVerification` to disable verification. A mismatch report identifies the affected transfer —
-including each endpoint's host, rank and PCI BDF and the first bad offset — and, when both endpoints
-are locally readable, distinguishes whether the observed mismatch was already present in the source
-or appeared during the transfer. Multinode CE/SM pair tests report the failing stage, write a
-dump per affected endpoint and mark the remaining tests `Skipped`. Other tests write a dump
-and abort on a mismatch.
+including each endpoint's host, rank and PCI BDF — and names the buffer checked. Multinode CE/SM
+pair tests report the first failing stage (preparation, warmup, destination reinitialization or
+post-copy), write a dump per affected endpoint and mark the remaining tests `Skipped`. Other
+tests abort on a mismatch and write a dump if the host re-read confirms it.
 
 The check fills the source buffer with the pattern the destination should end up with, and pre-fills
 the destination with a different marker. Afterwards a word still holding the marker is consistent
 with never having been written, and a word holding neither was corrupted.
 
-When the reporting process can independently read both the original source and the verified
-destination — meaning both are owned locally, have readable mappings, and are distinct buffers — the
-report compares the source content with the transfer result (read and write testcases report the same
-fault the same way):
+For ordinary copies without `--verifyStages`, `post-copy only (preparation not checked)` means
+there was no earlier check of the prepared data. If both buffers are independently readable, the
+report compares their contents **at readback**. This cannot establish when a value changed.
+Device buffers are now initialized, reset and checked on the owning device, and dump readback
+uses its own context. Host buffers are initialized and checked on the CPU. This changes background
+traffic relative to earlier releases. Measured peer copies still use the selected read/write context.
 
 | `source` | `transfer` | What happened | Where to look |
 |---|---|---|---|
-| OK | BAD | The source was intact and the data arrived wrong | The link between the endpoints, or the destination memory |
+| OK | BAD | Only the destination differs from the expected value | The transfer path or destination memory |
 | OK | NOT-WR | The destination retained its prefill marker | Consistent with an unwritten destination; inspect the transfer path and destination memory |
-| BAD | OK | The source memory already held the wrong value and it was moved faithfully | The source endpoint; the link is not implicated by this evidence |
-| BAD | BAD | The source is wrong and the destination differs from it as well | Both endpoints |
+| BAD | OK | Both endpoints contain the same unexpected value | Preparation path, source storage and readback |
+| BAD | BAD | The endpoints contain different unexpected values | Both endpoints and the transfer path |
 
 When the original source cannot be read independently — for example, because it is also the verified
 buffer in a split-warp copy, has no local mapping, or is owned by another process — the report drops
 the source/transfer split and shows only the top-level comparison of the received value (`actual`)
 against the expected value. Multinode pair reports identify the first failing verification stage
-and the endpoint where the mismatch was observed.
+and the endpoint where the mismatch was observed. A generated local read result contains
+per-thread match masks. Its offsets and bit counts describe the masks, not source addresses,
+individual read iterations or physical lanes.
 
 `flipped bits ever` is the union of the wrong bits over all bad values, `always` their intersection,
 so they tell you whether the failures share a bit position — not how often that bit fails. Read them
@@ -233,12 +323,22 @@ handful out of millions means marginal rather than stuck. With one or two bad va
 carries no information. These are diagnostic hints, not proof; the inference depends on the data
 pattern and the fault model.
 
+When the host re-read confirms a mismatch, the report and dump include the first word and byte
+offset, expected and actual words, their XOR and nonzero counts for bits 0 through 31. Each count
+is the number of mismatching words with that bit set in the XOR across the entire checked buffer,
+independent of the number of rows shown. For a split transfer the word and byte offsets are local
+to that buffer; multinode pair reports also give the logical word offset. If the re-read is clean,
+the original check still fails but no first mismatch or counts are invented. These additional
+failure fields preserve the ordinary payload columns. Split-warp copies overwrite both buffers,
+so their dumps omit the former src_content, source and transfer columns. Treat missing columns
+as unavailable evidence, not a successful source check.
+
 The following environment variables assist link fault diagnosis:
 
 | Variable | Description |
 |---|---|
 | `SAILBW_VERIFY=<srcId>,<dstId>[;<srcId>,<dstId>...]` | Inject post-copy faults on matching directions, e.g. `'0,1;2,3'`. Use device IDs locally or MPI ranks with `mpirun -x SAILBW_VERIFY`. One trailing `;` is allowed. Malformed lists fail at startup. |
-| `SAILBW_DUMP_PATH=<dir>` | Directory for the human-readable dump of mismatching values. The dump is written on every verification failure whether or not this is set; it defaults to the current directory. Each rank writes to its own node, so point this at a shared directory to collect all dumps. |
+| `SAILBW_DUMP_PATH=<dir>` | Directory for the human-readable dump of mismatching values. This setting changes the location of diagnostic dumps; it defaults to the current directory. Each rank writes to its own node, so point this at a shared directory to collect all dumps. |
 | `SAILBW_DUMP_SIZE=<N\|ALL>` | Number of bad values to dump (default 100; `ALL` dumps every mismatch). |
 
 ```

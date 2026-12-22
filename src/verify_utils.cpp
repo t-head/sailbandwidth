@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -50,14 +51,15 @@ struct VerifyMismatch {
     unsigned long long offset;
     unsigned int expected;
     unsigned int actual;
-    unsigned int srcValue;   // src content before the transfer
+    unsigned int srcValue;   // source read back after the device check failed
     unsigned int initValue;  // verified buffer's pre-fill content
 };
 
 // Outcome of the host re-scan of the endpoint buffers.
 struct VerifyScan {
     unsigned long long total = 0;
-    unsigned long long firstOffset = 0;
+    VerifyMismatch first{};
+    std::array<unsigned long long, 32> bitErrorCounts{};
     unsigned int flippedEver = 0;        // bits wrong in at least one bad value
     unsigned int flippedAlways = ~0u;    // bits wrong in every bad value
     unsigned long long srcOk = 0;        // source content verdict counts
@@ -66,7 +68,7 @@ struct VerifyScan {
     unsigned long long xferBad = 0;
     unsigned long long notWritten = 0;   // still holds the pre-fill sentinel
     bool srcReadable = false;            // source content is readable from its owning device
-    // True only when this process owns both endpoints, i.e. source and transfer can be told apart.
+    // Compare only independent snapshots from locally owned endpoints.
     // A multi-process (multinode) run always has one endpoint remote, so it stays false and only the
     // top-level received-vs-expected comparison is reported.
     bool attributable = false;
@@ -229,6 +231,11 @@ class OwnerContextGuard {
 // Copies a slice of an endpoint's buffer into host memory through its owning context.
 void readEndpointChunk(const MemcpyBuffer* buf, HGdeviceptr base, unsigned long long byteOffset,
                        void* host, size_t bytes) {
+    if (!buf->isDeviceBuffer()) {
+        std::memcpy(host, reinterpret_cast<const char*>(base) + byteOffset, bytes);
+        return;
+    }
+    ASSERT(ownedLocally(buf));
     OwnerContextGuard ownerCtx(buf);
     HG_ASSERT(hgMemcpyAsync(reinterpret_cast<HGdeviceptr>(host),
                             reinterpret_cast<HGdeviceptr>(reinterpret_cast<char*>(base) + byteOffset),
@@ -240,10 +247,11 @@ void readEndpointChunk(const MemcpyBuffer* buf, HGdeviceptr base, unsigned long 
 void writeIdentity(std::ostream& os, const char* prefix, const MemcpyBuffer* srcBuf,
                    const MemcpyBuffer* dstBuf, const std::string& sampleContext = std::string()) {
     field(os, prefix, "testcase") << currentTestcaseName << "\n";
+    if (gSettings.stressRounds != 1) field(os, prefix, "stress round") << gSettings.stressRound << "\n";
     field(os, prefix, "transport") << srcBuf->getBufferString() << " -> "
                                    << dstBuf->getBufferString() << "\n";
     if (!sampleContext.empty()) {
-        field(os, prefix, "phase") << sampleContext << "\n";
+        field(os, prefix, sampleContext.rfind("sample ", 0) == 0 ? "checkpoint" : "phase") << sampleContext << "\n";
     }
     field(os, prefix, "src") << "host=" << endpointHost(srcBuf) << "  rank=" << verifyLinkId(srcBuf)
                              << "  BDF=" << endpointBdf(srcBuf) << "\n";
@@ -252,6 +260,16 @@ void writeIdentity(std::ostream& os, const char* prefix, const MemcpyBuffer* src
 #ifdef MULTINODE
     field(os, prefix, "reported by") << "host=" << env->getHostname() << "  rank=" << worldRank << "\n";
 #endif
+}
+
+// The comparison kernel only signals a mismatch. Values and counts come from
+// one subsequent readback and may be unavailable for a transient error.
+void writeFirstMismatch(std::ostream& os, const char* prefix, const VerifyMismatch& first) {
+    field(os, prefix, "first bad offset") << first.offset << " (word) / "
+                                          << first.offset * sizeof(unsigned int) << " (byte)\n";
+    field(os, prefix, "first expected") << hex8(first.expected) << "\n";
+    field(os, prefix, "first actual") << hex8(first.actual) << "\n";
+    field(os, prefix, "first xor") << hex8(first.expected ^ first.actual) << "\n";
 }
 
 // Mismatch statistics (console report and dump header).
@@ -266,6 +284,11 @@ void writeStats(std::ostream& os, const char* prefix, const VerifyScan& scan,
         << "ever=" << hex8(scan.flippedEver) << " always=" << hex8(scan.flippedAlways)
         << (scan.flippedEver == scan.flippedAlways ? "  (the same bit(s) in every bad value)" : "")
         << "\n";
+    auto& counts = field(os, prefix, "bit error counts");
+    for (size_t bit = 0; bit < scan.bitErrorCounts.size(); ++bit) {
+        if (scan.bitErrorCounts[bit]) counts << " b" << bit << "=" << scan.bitErrorCounts[bit];
+    }
+    counts << "\n";
     // The source/transfer split is only meaningful when this process owns both endpoints; otherwise
     // the report stops at the received-vs-expected comparison above.
     if (scan.attributable) {
@@ -278,7 +301,7 @@ void writeStats(std::ostream& os, const char* prefix, const VerifyScan& scan,
     }
 }
 
-// Per-value verdicts: did src hold the expected pattern, and did the transfer preserve it?
+// Compare the two snapshots without assuming when the source acquired its value.
 const char* srcVerdict(const VerifyScan& scan, const VerifyMismatch& m) {
     if (!scan.srcReadable) {
         return "n/a";
@@ -311,9 +334,7 @@ VerifyScan scanVerifiedBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* ve
     // it, or when it is the verified buffer itself (the bidirectional split-warp copy rewrote it).
     HGdeviceptr srcBuffer = compareSource && ownedLocally(srcBuf) ? srcBuf->getBuffer() : 0;
     scan.srcReadable = srcBuffer != static_cast<HGdeviceptr>(0) && srcBuffer != buffer;
-    // Source vs transfer can only be told apart when this process can independently read the source
-    // and verified destination. A remote, unmapped, or self-verified source reports only received
-    // vs expected.
+    // Remote or self-verified buffers only support an actual-versus-expected comparison.
     scan.attributable = scan.srcReadable && ownedLocally(verifiedBuf);
     if (listLimit != kDumpSizeAll) {
         scan.listed.reserve(std::min<size_t>(kMaxDumpReserve, static_cast<size_t>(listLimit)));
@@ -340,12 +361,14 @@ VerifyScan scanVerifiedBuffer(const MemcpyBuffer* srcBuf, const MemcpyBuffer* ve
             VerifyMismatch m = {offset, expected, chunk[k],
                                 scan.attributable ? srcChunk[k] : 0u,
                                 scan.haveInitPattern ? hostInitPattern[offset % numPatternElements] : 0u};
-            if (scan.total == 0) {
-                scan.firstOffset = offset;
-            }
+            if (scan.total == 0) scan.first = m;
             scan.total++;
-            scan.flippedEver |= expected ^ m.actual;
-            scan.flippedAlways &= expected ^ m.actual;
+            const unsigned int diff = expected ^ m.actual;
+            scan.flippedEver |= diff;
+            scan.flippedAlways &= diff;
+            for (size_t bit = 0; bit < scan.bitErrorCounts.size(); ++bit) {
+                scan.bitErrorCounts[bit] += (diff >> bit) & 1u;
+            }
             if (scan.attributable) {
                 if (m.srcValue == expected) scan.srcOk++; else scan.srcBad++;
                 if (scan.haveInitPattern && m.actual == m.initValue) {
@@ -407,6 +430,7 @@ std::string openDumpFile(std::ofstream& file, const MemcpyBuffer* srcBuf, const 
     name << "_rank" << worldRank;
 #endif
     if (dumpTag.empty()) name << "_off" << firstOffset;
+    if (gSettings.stressRounds != 1) name << "_round" << gSettings.stressRound;
     name << "_" << timestamp << dumpTag << ".txt";
     const std::string path = name.str();
     file.open(path);
@@ -433,29 +457,45 @@ void writeDumpLegend(std::ostream& f, bool attributable) {
     }
     f << "# columns: expected = value this word should have; actual = value received;\n"
       << "#          src_content = value the source holds; xor = expected^actual; source/transfer\n"
-      << "#          = where the problem is (see below). Each buffer is read from the device that\n"
-      << "#          owns it, so the result does not depend on the testcase direction\n"
+      << "#          compare endpoint contents at readback, not the time of corruption\n"
       << "#\n"
       << "# how to read:\n"
-      << "#   source=OK  transfer=BAD    -> the source was correct but a wrong value arrived: the\n"
-      << "#                                 problem is the link, or the destination memory\n"
+      << "#   source=OK  transfer=BAD    -> the source matches, the destination differs\n"
       << "#   source=OK  transfer=NOT-WR -> the destination retained its prefill marker;\n"
       << "#                                 consistent with an unwritten destination\n"
-      << "#   source=BAD transfer=OK     -> the source was already wrong and was copied unchanged:\n"
-      << "#                                 the link is not implicated by this evidence;\n"
-      << "#                                 the source is the problem\n"
-      << "#   source=BAD transfer=BAD    -> the source is wrong and a different wrong value arrived\n"
+      << "#   source=BAD transfer=OK     -> both endpoints contain the same unexpected value;\n"
+      << "#                                 preparation may itself have used a peer link\n"
+      << "#   source=BAD transfer=BAD    -> the two endpoints contain different unexpected values\n"
       << "#   flipped bits ever/always   -> ever: bits wrong in at least one value; always: bits\n"
       << "#                                 wrong in every value\n"
       << "#\n";
 }
 
+void writeVerificationContext(std::ostream& os, const char* prefix, ReportStage stage,
+                              const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
+                              const MemcpyBuffer* verifiedBuf) {
+    field(os, prefix, "verification stage") << verificationStageName(stage) << '\n';
+    auto& identity = field(os, prefix, "verified buffer");
+    if (stage != ReportStage::Data && srcBuf != dstBuf) {
+        identity << (srcBuf == verifiedBuf ? "source" : "destination");
+        if (verifiedBuf->getMPIRank() >= 0) identity << ", owner rank " << verifiedBuf->getMPIRank();
+        else identity << ", " << verifiedBuf->getBufferString();
+    } else {
+        // The local read mask and write pattern have no independent source payload.
+        identity << (srcBuf == dstBuf ? "generated: " : verifiedBuf == srcBuf ? "src: " : "dst: ")
+                 << verifiedBuf->getBufferString();
+    }
+    identity << '\n';
+}
+
 // Write the mismatch dump; returns the file path, or an empty string on failure.
 std::string writeDumpFile(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
                           const MemcpyBuffer* verifiedBuf, HGdeviceptr buffer, const VerifyScan& scan,
-                          unsigned long long numElements, const char* patternName) {
+                          unsigned long long numElements, const char* patternName,
+                          ReportStage stage = ReportStage::Data, const std::string& context = {},
+                          const std::string& tag = {}) {
     std::ofstream f;
-    const std::string path = openDumpFile(f, srcBuf, dstBuf, verifyLinkId(verifiedBuf), scan.firstOffset);
+    const std::string path = openDumpFile(f, srcBuf, dstBuf, verifyLinkId(verifiedBuf), scan.first.offset, context, tag);
     if (!f.is_open()) {
         std::stringstream w;
         w << "data-verification dump: cannot create file '" << path << "'";
@@ -463,10 +503,12 @@ std::string writeDumpFile(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf
         return "";
     }
 
+    writeVerificationContext(f, "# ", stage, srcBuf, dstBuf, verifiedBuf);
     field(f, "# ", "buffer") << (void*)buffer << "\n";
     if (patternName != nullptr) {
         field(f, "# ", "pattern") << patternName << "\n";
     }
+    writeFirstMismatch(f, "# ", scan.first);
     writeStats(f, "# ", scan, numElements);
     field(f, "# ", "shown below") << scan.listed.size() << " of " << scan.total << " bad values";
     if (scan.total > scan.listed.size()) {
@@ -515,11 +557,6 @@ void writeMismatchRow(std::ostream& os, const VerifyMismatch& m) {
 
 const char* const kPhaseTransientNote = "device check failed; host re-read found no mismatch (may be transient)";
 
-void writeOwner(std::ostream& os, const char* prefix, const MemcpyBuffer* srcBuf, const MemcpyBuffer* verifiedBuf) {
-    field(os, prefix, "verified buffer") << (srcBuf == verifiedBuf ? "source" : "destination")
-                                         << ", owner rank " << verifyLinkId(verifiedBuf) << '\n';
-}
-
 void writeFailureSummary(std::ostream& r, const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
                          const MemcpyBuffer* verifiedBuf, HGdeviceptr buffer, const VerifyScan& scan,
                          unsigned long long numElements, ReportStage stage, const std::string& sampleContext,
@@ -533,11 +570,7 @@ void writeFailureSummary(std::ostream& r, const MemcpyBuffer* srcBuf, const Memc
         case ReportStage::PostCopy: r << "Post-copy verification FAILED (preparation passed)\n"; break;
     }
     writeIdentity(r, "  ", srcBuf, dstBuf, sampleContext);
-    if (phased) {
-        writeOwner(r, "  ", srcBuf, verifiedBuf);
-    } else if (srcBuf != dstBuf && verifiedBuf == srcBuf) {
-        field(r, "  ", "verified buffer") << "source\n";
-    }
+    writeVerificationContext(r, "  ", stage, srcBuf, dstBuf, verifiedBuf);
     if (patternName != nullptr) {
         field(r, "  ", "pattern") << patternName << "\n";
     }
@@ -546,15 +579,10 @@ void writeFailureSummary(std::ostream& r, const MemcpyBuffer* srcBuf, const Memc
             "the check found a mismatch but reading the buffer back showed none (may be transient)") << '\n';
     } else {
         if (!phased) {
-            HGdeviceptr firstAddr = (HGdeviceptr)((char*)buffer + scan.firstOffset * sizeof(unsigned int));
+            HGdeviceptr firstAddr = (HGdeviceptr)((char*)buffer + scan.first.offset * sizeof(unsigned int));
             field(r, "  ", "first bad address") << (void*)firstAddr << "\n";
         }
-        field(r, "  ", "first bad offset") << scan.firstOffset << " (word) / "
-                                           << scan.firstOffset * sizeof(unsigned int) << " (byte)\n";
-        if (patternName != nullptr) {
-            field(r, "  ", "first expected") << hex8(scan.listed.front().expected) << "\n";
-            field(r, "  ", "first actual") << hex8(scan.listed.front().actual) << "\n";
-        }
+        writeFirstMismatch(r, "  ", scan.first);
         writeStats(r, "  ", scan, numElements);
     }
     const bool injectionPossible = phased ? stage == ReportStage::PostCopy && verifiedBuf == dstBuf
@@ -573,13 +601,14 @@ void reportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
     const VerifyScan scan = scanVerifiedBuffer(srcBuf, verifiedBuf, buffer, expectedWord, hostInitPattern,
                                                numElements, numPatternElements, parseDumpSize(), compareSource);
     std::stringstream r;
-    writeFailureSummary(r, srcBuf, dstBuf, verifiedBuf, buffer, scan, numElements, ReportStage::Data, {}, patternName);
+    const auto stage = patternName && gSettings.verifyStages ? ReportStage::PostCopy : ReportStage::Data;
+    writeFailureSummary(r, srcBuf, dstBuf, verifiedBuf, buffer, scan, numElements, stage, {}, patternName);
     if (scan.total == 0) {
         RecordError(r);
         return;
     }
     std::string path = writeDumpFile(srcBuf, dstBuf, verifiedBuf, buffer, scan,
-                                     numElements, patternName);
+                                     numElements, patternName, stage);
     if (!path.empty()) {
 #ifdef MULTINODE
         field(r, "  ", "dumped file") << env->getHostname() << ":" << path
@@ -593,9 +622,60 @@ void reportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
 
 }  // namespace
 
+const char* verificationStageName(ReportStage stage) {
+    switch (stage) {
+        case ReportStage::Data: return "post-copy only (preparation not checked)";
+        case ReportStage::Preparation: return "preparation";
+        case ReportStage::Warmup: return "warmup";
+        case ReportStage::DestinationReset: return "destination reinitialization";
+        case ReportStage::PostCopy: return "post-copy";
+    }
+    return "unknown";
+}
+
 int verifyLinkId(const MemcpyBuffer* buf) {
     int rank = buf->getMPIRank();
     return rank >= 0 ? rank : buf->getBufferIdx();
+}
+
+static std::string formatCheckpoint(const MemcpyBuffer* src, const MemcpyBuffer* dst,
+                                    const MemcpyBuffer* checked, const VerifyScan& scan,
+                                    size_t words, ReportStage stage, unsigned int sample, size_t transport) {
+    const HGdeviceptr buffer = checked->getBuffer();
+    const std::string context = "sample " + std::to_string(sample) + ", transport " + std::to_string(transport);
+    std::stringstream report;
+    writeFailureSummary(report, src, dst, checked, buffer, scan, words, stage, context, nullptr);
+    if (scan.total) {
+        const std::string tag = "_pid" + std::to_string(getpid()) + "_sample" + std::to_string(sample) +
+                                "_transport" + std::to_string(transport) + (checked == src ? "_source" : "_destination");
+        const auto path = writeDumpFile(src, dst, checked, buffer, scan, words, nullptr, stage, context, tag);
+        field(report, "  ", "dumped file") << (path.empty() ? "unavailable" : env->getHostname() + ":" + path) << '\n';
+    }
+    return report.str();
+}
+
+std::string verifyStageMismatch(const MemcpyBuffer* src, const MemcpyBuffer* dst,
+                                const MemcpyBuffer* checked, const unsigned int* pattern,
+                                size_t words, unsigned int patternWords, ReportStage stage,
+                                unsigned int sample, size_t transport) {
+    const auto expected = [&](uint64_t offset) { return pattern[offset % patternWords]; };
+    const auto scan = scanVerifiedBuffer(src, checked, checked->getBuffer(), expected, nullptr,
+                                         words, patternWords, parseDumpSize(), false);
+    return formatCheckpoint(src, dst, checked, scan, words, stage, sample, transport);
+}
+
+std::string checkLocalReadInput(const MemcpyBuffer* src, const MemcpyBuffer* dst,
+                                size_t words, ReportStage stage, unsigned int sample, size_t transport) {
+    // The input is indexed by uint4, not a repeating copy pattern. Do not
+    // interpret the four-byte placeholder destination as a payload.
+    const auto expected = [](uint64_t word) {
+        constexpr unsigned int add[] = {0, 0x12345678u, 0xABCDEF01u, 0xDEADBEEFu};
+        return static_cast<unsigned int>(word / 4) + add[word % 4];
+    };
+    const auto scan = scanVerifiedBuffer(src, src, src->getBuffer(), expected, nullptr,
+                                         words, 0, parseDumpSize(), false);
+    if (scan.total == 0) return {};
+    return formatCheckpoint(src, dst, src, scan, words, stage, sample, transport);
 }
 
 std::string validateVerificationSpec() {
@@ -603,13 +683,17 @@ std::string validateVerificationSpec() {
 }
 
 void verifyInjectFaultIfRequested(HGdeviceptr buffer, unsigned long long size, int linkSrcId,
-                                  int linkDstId, const std::shared_ptr<NodeHelper>& nodeHelper) {
+                                  int linkDstId, const std::shared_ptr<NodeHelper>& nodeHelper, bool hostBuffer) {
     if (!faultMatchesLink(linkSrcId, linkDstId)) {
         return;
     }
     // A valid payload cannot contain eight consecutive zero words at its head.
     unsigned int anomalies[8] = {0};
     size_t corruptBytes = static_cast<size_t>(std::min<unsigned long long>(sizeof(anomalies), size));
+    if (hostBuffer) {
+        std::memset(reinterpret_cast<void*>(buffer), 0, corruptBytes);
+        return;
+    }
     HG_ASSERT(hgMemcpyAsync(buffer, (HGdeviceptr)anomalies, corruptBytes, HG_STREAM_PER_THREAD));
     HG_ASSERT(nodeHelper->streamSynchronizeWrapper(HG_STREAM_PER_THREAD));
 }
@@ -618,8 +702,10 @@ void verifyReportFailure(const MemcpyBuffer* srcBuf, const MemcpyBuffer* dstBuf,
                          const MemcpyBuffer* verifiedBuf, const unsigned int* hostPattern,
                          const unsigned int* hostInitPattern, unsigned long long numElements,
                          unsigned int numPatternElements) {
+    // Split-warp copies overwrite parts of both buffers, so neither is an
+    // independent source snapshot. Only ordinary copies supply a prefill pattern.
     reportFailure(srcBuf, dstBuf, verifiedBuf, verifiedBuf->getBuffer(), hostPattern,
-                  hostInitPattern, numElements, numPatternElements, nullptr, true);
+                  hostInitPattern, numElements, numPatternElements, nullptr, hostInitPattern != nullptr);
 }
 
 void verifyReportPatternFailure(const MemcpyBuffer* owner, HGdeviceptr buffer,
@@ -637,27 +723,22 @@ std::string dumpAndFormatPairMismatch(const MemcpyBuffer* srcBuf, const MemcpyBu
                                 unsigned long long logicalWordBase, ReportStage stage) {
     const size_t numElements = bytes / sizeof(uint32_t);
     const auto expectedWord = [seed](uint64_t offset) { return pairPatternWord(seed, offset); };
-    const char* stageName = nullptr;
-    switch (stage) {
-        case ReportStage::Preparation: stageName = "preparation"; break;
-        case ReportStage::Warmup: stageName = "warmup"; break;
-        case ReportStage::DestinationReset: stageName = "destination reinitialization"; break;
-        case ReportStage::PostCopy: stageName = "post-copy"; break;
-        case ReportStage::Data: ASSERT(false); break;
-    }
+    ASSERT(stage != ReportStage::Data);
     HGdeviceptr buffer = verifiedBuf->getBuffer();
     const unsigned long long listLimit = parseDumpSize();
     std::ofstream file;
     const std::string path = openDumpFile(file, srcBuf, dstBuf, verifyLinkId(verifiedBuf), 0, sampleContext, dumpTag);
-    field(file, "# ", "verification stage") << stageName << '\n';
+    writeVerificationContext(file, "# ", stage, srcBuf, dstBuf, verifiedBuf);
     field(file, "# ", "logical word base") << logicalWordBase << '\n';
-    writeOwner(file, "# ", srcBuf, verifiedBuf);
     unsigned long long written = 0;
     const auto scan = scanVerifiedBuffer(srcBuf, verifiedBuf, buffer, expectedWord, nullptr,
                                          numElements, 0, std::min(listLimit, kDefaultDumpSize), false,
         [&](const VerifyMismatch &m) {
             if (written < listLimit) {
-                if (written == 0) file << "# offset(word) expected actual xor\n";
+                if (written == 0) {
+                    writeFirstMismatch(file, "# ", m);
+                    file << "# offset(word) expected actual xor\n";
+                }
                 writeMismatchRow(file, m);
                 written++;
             }
@@ -673,7 +754,7 @@ std::string dumpAndFormatPairMismatch(const MemcpyBuffer* srcBuf, const MemcpyBu
     writeFailureSummary(report, srcBuf, dstBuf, verifiedBuf, buffer, scan, numElements,
                         stage, sampleContext, nullptr);
     if (scan.total != 0) {
-        field(report, "  ", "first bad logical offset") << logicalWordBase + scan.firstOffset << " (word)\n";
+        field(report, "  ", "first bad logical offset") << logicalWordBase + scan.first.offset << " (word)\n";
     }
     field(report, "  ", "dumped file") << env->getHostname() << ":" << path
                                        << (dumpOk ? "\n" : scan.total == 0 ? " (FAILED to create or write)\n"
