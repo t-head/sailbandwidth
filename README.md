@@ -256,7 +256,8 @@ Build the multinode version:
 
 Multinode runs require MPI and a configured PTG-IMEX service with the corresponding channels created.
 Multinode testcases carry the `multinode` prefix and cover device-to-device transfers (read/write,
-unidirectional/bidirectional, over both CE and SM) as well as all-to-one and all-from-one
+unidirectional/bidirectional, over both CE and SM), device-to-device pointer-chase latency over SM
+(`multinode_device_to_device_latency_sm`), as well as all-to-one and all-from-one
 aggregation over SM.
 
 Run on a single node for local testing:
@@ -414,6 +415,7 @@ For a multi-node run, `--pair` applies to:
 
 - `multinode_device_to_device_memcpy_*`
 - `multinode_device_to_device_bidirectional_memcpy_*`
+- `multinode_device_to_device_latency_sm`
 
 For multinode tests, run with exactly 2 MPI ranks (one per PPU). Each rank's UUID must be the PPU that rank will use. A hostfile pointing to the two nodes of interest must already be configured for MPI.
 
@@ -439,9 +441,9 @@ COEFFICIENT_OF_VARIATION multinode_device_to_device_memcpy_write_ce 0.00
 
 ## Concurrent Pair Schedule
 
-Use `--maxConcurrentPairs` for multinode CE/SM D2D tests on independent links in one ICN domain.
-Use one rank per PPU and pass the same arguments to all ranks. Concurrent runs require
-fabric handles and mapped host memory.
+Use `--maxConcurrentPairs` for multinode CE/SM D2D bandwidth and `multinode_device_to_device_latency_sm`
+tests on independent links in one ICN domain. Use one rank per PPU and pass the same arguments to
+all ranks. Concurrent bandwidth runs require fabric handles and mapped host memory.
 
 ```bash
 # Scan all pairs on two nodes with eight PPUs each.

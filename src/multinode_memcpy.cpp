@@ -19,6 +19,9 @@
 #ifdef MULTINODE
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <mpi.h>
 #include <random>
 #include <set>
@@ -38,6 +41,10 @@ static HGresult MPIstreamSyncHelper(HGstream stream) {
         ASSERT(MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE) == MPI_SUCCESS);
     }
     return err;
+}
+
+HGresult multinodeStreamSync(HGstream stream) {
+    return MPIstreamSyncHelper(stream);
 }
 
 HGresult MultinodeMemoryAllocation::streamSynchronizeWrapper(HGstream stream) const {
@@ -205,6 +212,17 @@ MultinodeDeviceBufferUnicast::MultinodeDeviceBufferUnicast(size_t bufferSize, in
     MultinodeDeviceBuffer(bufferSize, MPI_rank),
     MemoryAllocation(bufferSize, MPI_rank) {
     buffer = MemoryAllocation.getBuffer();
+}
+
+MultinodeDeviceBufferUnicast::~MultinodeDeviceBufferUnicast() {
+    // Abort immediately on uncoordinated exceptions before MemoryAllocation's
+    // destructor enters MPI_Barrier while other ranks wait in collectives.
+    if (std::uncaught_exceptions()) {
+        std::fprintf(stderr, "Unrecoverable MPI exception on rank %d, testcase=%s\n",
+                     worldRank, currentTestcaseName.c_str());
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        std::exit(1);
+    }
 }
 
 MultinodeDeviceBufferMulticast::MultinodeDeviceBufferMulticast(size_t bufferSize, int MPI_rank):

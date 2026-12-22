@@ -132,6 +132,7 @@ std::vector<Testcase*> createNodeTestcases() {
             new MultinodeDeviceToDeviceBidirTransfer(CopyInitiator::TMA, AccessType::Write),
             new MultinodeAllToOneWriteSM(),
             new MultinodeAllFromOneReadSM(),
+            new MultinodeDeviceToDeviceLatencySM(),
             // new MultinodeBroadcastOneToAllSM(),
             // new MultinodeBroadcastAllToAllSM(),
             // new MultinodeBisectWriteCE(),
@@ -170,7 +171,8 @@ Testcase* findTestcase(std::vector<Testcase*> &testcases, std::string id) {
 
 // Testcases whose device-to-device sweep is restricted (single-node) or PPU-bound (multinode) by --pair.
 static bool testcaseKeyUsesPpuPairSelection(const std::string &k) {
-    if (k == "device_to_device_latency_sm" || k == "device_to_device_latency_tma") return true;
+    if (k == "device_to_device_latency_sm" || k == "device_to_device_latency_tma" ||
+        k == "multinode_device_to_device_latency_sm") return true;
     static const char *const prefixes[] = {
         "device_to_device_memcpy_",
         "device_to_device_bidirectional_memcpy_",
@@ -304,7 +306,8 @@ TestcaseOutcome runTestcase(std::vector<Testcase*> &testcases, const std::string
 
         // Run the testcase
         if (test->testKey() == "host_device_latency_sm" || test->testKey() == "device_to_device_latency_sm" ||
-            test->testKey() == "device_to_device_latency_tma") {
+            test->testKey() == "device_to_device_latency_tma" ||
+            test->testKey() == "multinode_device_to_device_latency_sm") {
             // use fixed-size buffer for latency tests
             test->run(2 * _MiB, gSettings.loopCount);
         } else {

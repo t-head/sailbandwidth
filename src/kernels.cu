@@ -462,6 +462,33 @@ __global__ void ptrChasingKernel(struct LatencyNode *data, size_t size, unsigned
     }
 }
 
+// multinode preload ptr
+// Write the linked list through the owner's local mapping (`localData`) while
+// encoding each `next` pointer relative to the executor rank's mapped base
+// virtual address (`targetBaseAddr`). Fabric allocations map at independent VAs
+// per process, so using the owner's VA would break remote pointer chasing.
+__global__ void initPtrChasingBufferKernel(struct LatencyNode *localData, uintptr_t targetBaseAddr, uint64_t numNodes, unsigned int stride) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < numNodes) {
+        const uint64_t nextIdx = (idx + stride) % numNodes;
+        localData[idx].next = reinterpret_cast<struct LatencyNode *>(targetBaseAddr + nextIdx * sizeof(struct LatencyNode));
+    }
+}
+
+HGresult initPtrChasingBuffer(HGstream stream, HGdeviceptr localBuffer, HGdeviceptr targetBaseAddress, size_t bufferSize, unsigned int stride) {
+    const uint64_t numNodes = bufferSize / sizeof(struct LatencyNode);
+    ASSERT(numNodes > 0);
+    const unsigned int threadsPerBlock = 512;
+    const unsigned long long blocks = (numNodes + threadsPerBlock - 1) / threadsPerBlock;
+    initPtrChasingBufferKernel<<<blocks, threadsPerBlock, 0, stream>>>(
+        reinterpret_cast<struct LatencyNode *>(localBuffer),
+        static_cast<uintptr_t>(targetBaseAddress),
+        numNodes,
+        stride);
+    HGGC_ASSERT(hggcGetLastError());
+    return HGGC_SUCCESS;
+}
+
 static __device__ __noinline__
 void mc_st_u32(unsigned int *dst, unsigned int v) {
 }
@@ -504,19 +531,20 @@ void launchPtrChasingKernelTMA(HGstream stream, void* data, size_t size,
 }
 
 double latencyPtrChaseKernel(const int srcId, void* data, size_t size, unsigned long long latencyMemAccessCnt,
-                            unsigned smCount, PtrChasingKernel kernel) {
+                             unsigned smCount, PtrChasingKernel kernel, StreamSyncFunc streamSync) {
     HGstream stream;
     int device, clock_rate_khz;
-    double latencySum = 0.0f, finalLatencyPerAccessNs = 0.0;
+    double latencySum = 0.0, finalLatencyPerAccessNs = 0.0;
     HGcontext srcCtx;
     hggcEvent_t start, end;
     float latencyMs = 0;
 
-    HGGC_ASSERT(hggcEventCreate(&start));
-    HGGC_ASSERT(hggcEventCreate(&end));
-
+    // Retain and activate the executor context before creating context-bound events and streams.
     HG_ASSERT(hgDevicePrimaryCtxRetain(&srcCtx, srcId));
     HG_ASSERT(hgCtxSetCurrent(srcCtx));
+
+    HGGC_ASSERT(hggcEventCreate(&start));
+    HGGC_ASSERT(hggcEventCreate(&end));
 
     HG_ASSERT(hgStreamCreate(&stream, HG_STREAM_DEFAULT));
     HG_ASSERT(hgCtxGetDevice(&device));
@@ -530,19 +558,26 @@ double latencyPtrChaseKernel(const int srcId, void* data, size_t size, unsigned 
         blocks = smCount;
         ADJUST_SM_COUNT_FOR_SINGLE_DIE(blocks);
     }
+    ASSERT(blocks > 0);
+    const unsigned int accessesPerBlock = static_cast<unsigned int>(std::max<unsigned long long>(1ULL, latencyMemAccessCnt / blocks));
+    const unsigned long long totalAccesses = static_cast<unsigned long long>(accessesPerBlock) * blocks;
+
     for (int targetBlock = 0; targetBlock < blocks; ++targetBlock) {
         HGGC_ASSERT(hggcEventRecord(start, stream));
-        kernel(stream, data, size, latencyMemAccessCnt / blocks, targetBlock, blocks);
+        kernel(stream, data, size, accessesPerBlock, targetBlock, blocks);
         HGGC_ASSERT(hggcEventRecord(end, stream));
         HGGC_ASSERT(hggcGetLastError());
-        HG_ASSERT(hgStreamSynchronize(stream));
-        hggcEventElapsedTime(&latencyMs, start, end);
-        latencySum += (latencyMs / 1000);
+        // Use the caller's stream sync wrapper (e.g. MPI progress polling) when provided.
+        HG_ASSERT(streamSync ? streamSync(stream) : hgStreamSynchronize(stream));
+        HGGC_ASSERT(hggcEventElapsedTime(&latencyMs, start, end));
+        latencySum += (latencyMs / 1000.0);
     }
-    finalLatencyPerAccessNs = (latencySum * 1.0E9) / (latencyMemAccessCnt);
+    finalLatencyPerAccessNs = (latencySum * 1.0E9) / static_cast<double>(totalAccesses);
 
     HGGC_ASSERT(hggcEventDestroy(start));
     HGGC_ASSERT(hggcEventDestroy(end));
+    HG_ASSERT(hgStreamDestroy(stream));
+    HG_ASSERT(hgDevicePrimaryCtxRelease(srcId));
 
     return finalLatencyPerAccessNs;
 }
@@ -1330,6 +1365,11 @@ void preloadKernels(int deviceCount) {
         hggcFuncGetAttributes(&unused, &splitWarpCopyKernel);
         hggcFuncGetAttributes(&unused, &multicastCopyKernel);
         hggcFuncGetAttributes(&unused, &ptrChasingKernel);
+#ifdef MULTINODE
+        if (iDev == localDevice) {
+            HGGC_ASSERT(hggcFuncGetAttributes(&unused, &initPtrChasingBufferKernel));
+        }
+#endif
         hggcFuncGetAttributes(&unused, &multicastCopyKernel);
         hggcFuncGetAttributes(&unused, &memsetKernelDevice);
         hggcFuncGetAttributes(&unused, &stridingReadOnlyKernel);

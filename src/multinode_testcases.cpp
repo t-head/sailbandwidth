@@ -342,6 +342,70 @@ void MultinodeAllFromOneReadSM::run(unsigned long long size, unsigned long long 
     output->addTestcaseResults(bandwidthValues, "memcpy SM All PPUs <- PPU(column) total bandwidth (GB/s)");
 }
 
+// ============================================================================
+// MultinodeDeviceToDeviceLatencySM
+// ============================================================================
+
+FilterResult MultinodeDeviceToDeviceLatencySM::filter() {
+    auto r = Testcase::filterHasMultiplePPUsMultinode();
+    if (!r) return r;
+    if (gSettings.targetNumPairs == 0) return FilterResult::pass();
+    return Testcase::filterFabricHandle();
+}
+
+void MultinodeDeviceToDeviceLatencySM::run(unsigned long long size, unsigned long long loopCount) {
+    PeerValueMatrix<double> latencyValues(worldSize, worldSize, key, gSettings.perfFormatter, LATENCY);
+    if (gSettings.isConcurrentPairSchedule()) {
+        runConcurrentPairs(size, latencyValues);
+        latencyValues.dataFlow = "column -> row";
+        output->addTestcaseResults(latencyValues, "Device to Device Latency SM PPU(row) <-> PPU(column) (ns)");
+        return;
+    }
+
+    const auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
+
+    if (!pairs.empty()) {
+        // Allocate before constructing collective peer buffers so a rank-local
+        // allocation failure cannot trigger peerBuffer's destructor barrier out of order.
+        std::vector<unsigned long long> mappedAddrs(static_cast<size_t>(worldSize), 0);
+        MemPtrChaseOperation ptrChaseOp(latencyMemAccessCnt, localDevice);
+        for (const auto &pair : pairs) {
+            const int srcRank = pair.first;
+            const int peerRank = pair.second;
+            MultinodeDeviceBufferUnicast peerBuffer(size, peerRank);
+
+            // Fabric allocations are mapped independently per process, so gather every
+            // rank's mapped virtual address for this peer buffer.
+            unsigned long long localBufferAddr = static_cast<unsigned long long>(peerBuffer.getBuffer());
+            ASSERT(MPI_Allgather(&localBufferAddr, 1, MPI_UNSIGNED_LONG_LONG,
+                                 mappedAddrs.data(), 1, MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD) == MPI_SUCCESS);
+            const unsigned long long executorBaseAddr = mappedAddrs[srcRank];
+            ASSERT(executorBaseAddr != 0);
+
+            if (worldRank == peerRank) {
+                HG_ASSERT(hgCtxSetCurrent(peerBuffer.getPrimaryCtx()));
+                HG_ASSERT(initPtrChasingBuffer(HG_STREAM_PER_THREAD,
+                                               peerBuffer.getBuffer(),
+                                               static_cast<HGdeviceptr>(executorBaseAddr),
+                                               size,
+                                               strideLen));
+                HG_ASSERT(multinodeStreamSync(HG_STREAM_PER_THREAD));
+            }
+            ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+
+            double latencyNs = 0.0;
+            if (worldRank == srcRank) {
+                latencyNs = ptrChaseOp.doPtrChase(localDevice, peerBuffer, launchPtrChasingKernelSM, multinodeStreamSync);
+            }
+            ASSERT(MPI_Bcast(&latencyNs, 1, MPI_DOUBLE, srcRank, MPI_COMM_WORLD) == MPI_SUCCESS);
+            latencyValues.value(srcRank, peerRank) = latencyNs;
+        }
+    }
+
+    latencyValues.dataFlow = "column -> row";
+    output->addTestcaseResults(latencyValues, "Device to Device Latency SM PPU(row) <-> PPU(column) (ns)");
+}
+
 void MultinodeBroadcastOneToAllSM::run(unsigned long long size, unsigned long long loopCount) {
     PeerValueMatrix<double> bandwidthValues(1, worldSize, key);
     MemcpyOperation memcpyInstance(loopCount, new MemcpyInitiatorMulticastWrite(), new NodeHelperMulti(), PREFER_DST_CONTEXT, MemcpyOperation::SUM_BW);

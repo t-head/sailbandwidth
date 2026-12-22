@@ -40,14 +40,17 @@ void preloadKernels(int deviceCount);
 
 using PtrChasingKernel = void (*)(HGstream stream, void* data, size_t size,
                                  unsigned int accesses, unsigned int targetBlock, unsigned int smCount);
+using StreamSyncFunc = HGresult (*)(HGstream);
 
 void launchPtrChasingKernelSM(HGstream stream, void* data, size_t size,
                              unsigned int accesses, unsigned int targetBlock, unsigned int smCount);
 void launchPtrChasingKernelTMA(HGstream stream, void* data, size_t size,
                               unsigned int accesses, unsigned int targetBlock, unsigned int smCount);
+HGresult initPtrChasingBuffer(HGstream stream, HGdeviceptr localBuffer, HGdeviceptr targetBaseAddress,
+                              size_t bufferSize, unsigned int stride);
 
 double latencyPtrChaseKernel(const int srcId, void* data, size_t size, unsigned long long latencyMemAccessCnt,
-                            unsigned smCount, PtrChasingKernel kernel);
+                             unsigned smCount, PtrChasingKernel kernel, StreamSyncFunc streamSync = nullptr);
 HGresult memsetKernel(HGstream stream, HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements);
 HGresult memcmpKernel(HGstream stream, HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, HGdeviceptr errorFlag);
 HGresult multicastMemcmpKernel(HGstream stream, HGdeviceptr buffer, HGdeviceptr pattern, unsigned long long num_elements, unsigned int num_pattern_elements, HGdeviceptr errorFlag);

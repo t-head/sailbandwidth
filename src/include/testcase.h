@@ -670,6 +670,21 @@ class MultinodeAllFromOneReadSM: public Testcase {
     }
 };
 
+class MultinodeDeviceToDeviceLatencySM : public Testcase {
+ public:
+    MultinodeDeviceToDeviceLatencySM() : Testcase("multinode_device_to_device_latency_sm",
+            "\tMeasures latency of a pointer dereference operation between each pair of accessible peers across MPI ranks.\n"
+            "\tA 2MB fabric buffer is allocated on a peer PPU and is accessed by the source PPU to determine latency.\n"
+            "\t--bufferSize flag is ignored") {}
+    virtual ~MultinodeDeviceToDeviceLatencySM() {}
+    PairScheduleMode supportedPairSchedule() const override { return PairScheduleMode::Concurrent; }
+    void run(unsigned long long size, unsigned long long loopCount) override;
+    FilterResult filter() override;
+
+ private:
+    void runConcurrentPairs(unsigned long long size, PeerValueMatrix<double> &latencyValues);
+};
+
 class MultinodeBroadcastOneToAllSM: public Testcase {
  public:
     MultinodeBroadcastOneToAllSM() : Testcase("multinode_device_to_device_broadcast_one_to_all_sm",

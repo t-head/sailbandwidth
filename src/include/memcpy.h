@@ -412,9 +412,10 @@ class MemcpyOperation : public MemoryOperation {
 
 class MemPtrChaseOperation : public MemoryOperation {
  public:
-    MemPtrChaseOperation(unsigned long long loopCount);
+    explicit MemPtrChaseOperation(unsigned long long loopCount, int deviceId = 0);
     ~MemPtrChaseOperation() = default;
-    double doPtrChase(const int srcId, const MemcpyBuffer &peerBuffer, PtrChasingKernel kernel);
+    double doPtrChase(const int srcId, const MemcpyBuffer &peerBuffer, PtrChasingKernel kernel,
+                      StreamSyncFunc streamSync = nullptr);
  private:
     unsigned long long loopCount;
     unsigned int smCount;
