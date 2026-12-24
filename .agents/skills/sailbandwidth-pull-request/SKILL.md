@@ -48,12 +48,14 @@ The pull request title and description are intended for reviewers and are not re
 
 ### Review and merge
 
-15. At least one member other than the author must approve the current pull request head. Before merging, maintainers verify that the approval and completed Copilot review apply to the current head and that review discussions have been resolved; a successful gate based on an older review does not satisfy this requirement.
+15. One eligible non-author must approve the current head. Apply the main policy to all workflow and mixed changes. Test owners can approve test-only changes. Verify the current Copilot review, resolve discussions and fix all confirmed High and Blocker findings before merge.
 16. Every Copilot review comment must be explicitly classified as `addressed`, `won't fix`, or `incorrect`, with the corresponding change or rationale recorded before its conversation is resolved.
 17. All required CI checks must pass, and required checks must not be bypassed.
 18. The pull request must be merged with Squash and merge.
 19. At merge time, the pull request must contain exactly one commit, and the merge commit message must be identical to the commit message except for the pull request number appended to the title.
-20. The pull request is assigned at creation to the author on whose behalf the agent acts; assigning a different person is an explicit, manual adjustment. When the creating account cannot assign, the pull request is left unassigned and a maintainer is asked to assign it.
+20. Preserve explicit assignments. Otherwise assign the author by default, except for accounts listed for approval without automatic assignment. Never invite those accounts automatically.
+21. Wait until the PR is ready for review before requesting reviewers. Use the [workflow policy](../../../.github/WORKFLOWS.md) for main and CI review invitations. Report any routing failures.
+22. Match the commit footer’s open primary issue and exact `Refs` or `Closes` intent under Related issue. Additional issues are allowed.
 
 ## Result
 

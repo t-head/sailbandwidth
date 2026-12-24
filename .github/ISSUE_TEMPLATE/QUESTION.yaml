@@ -1,0 +1,22 @@
+name: sailbandwidth question
+description: Ask about usage, configuration or benchmark results
+title: "[Question]: "
+type: Task
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What are you trying to do or understand? Use the Bug form for a reproducible defect.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Usage context
+      description: Include relevant versions, hardware, command and output. Remove private information.
+  - type: textarea
+    id: attempts
+    attributes:
+      label: What have you tried?
+      description: Share the settings or documentation you have already checked.

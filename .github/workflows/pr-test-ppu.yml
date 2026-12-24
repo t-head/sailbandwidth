@@ -4,12 +4,11 @@ name: sailbandwidth checkin
 on:
   workflow_dispatch:                                       # manual trigger (web/API)
   pull_request:
-    branches: [main, 'release/v[0-9]+.[0-9]+.[0-9]+']     # development and release branches
-    # A PR edit re-checks the title and description; review events are omitted
-    # because the human-review job polls for approvals in the current run.
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    branches: [main, 'release/**']
+    # Retargeting needs new tests. Other edits use the independent metadata check.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
   push:
-    branches: [main, 'release/v[0-9]+.[0-9]+.[0-9]+']     # run again after merge
+    branches: [main, 'release/**']     # run again after merge
 
 permissions:
   contents: read
@@ -19,7 +18,13 @@ permissions:
   statuses: write
 
 concurrency:
-  group: ci-sailbandwidth-${{ github.event.pull_request.number || github.ref }}
+  # A metadata edit must not cancel prechecks for the original draft.
+  # Only the first conversion cancels ready work. Saved draft reruns stay isolated.
+  group: >-
+    ci-sailbandwidth-${{
+      github.event.action == 'edited' && github.event.changes.base == null && format('metadata-edit-{0}', github.event.pull_request.number) ||
+      github.event.pull_request.draft && (github.event.action != 'converted_to_draft' || github.run_attempt != '1') && format('draft-{0}', github.event.pull_request.number) ||
+      github.event.pull_request.number || github.ref }}
   cancel-in-progress: true                 # new runs cancel outdated ones
 
 jobs:
@@ -27,26 +32,55 @@ jobs:
   # Only meaningful for PR events; skipped for push / workflow_dispatch.
   precheck:
     name: Pre-check (Secret Scan)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)
     uses: t-head/.github/.github/workflows/user-precheck.yml@main
 
   # Stage 1: independent repository checks. Each reusable workflow publishes its
   # own status and runs the checkers from the pull request working tree.
   commit-message-check:
     name: Pre-check (Commit Message and DCO)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)
     uses: ./.github/workflows/commit-message-check.yml
 
+  # Metadata edits run independently. Recheck live metadata just before allocating hardware.
   pull-request-check:
-    name: Pre-check (Pull Request)
-    if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/pull-request-check.yml
+    name: Verify module approval and current PR
+    needs: [human-review]
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install checker dependencies
+        run: python3 -m pip install --disable-pip-version-check -r .github/workflows/scripts/requirements-checks.txt
+      - name: Verify policy regression tests before hardware
+        run: python3 -B -m unittest discover -s .github/workflows/scripts -p 'test_check_in.py' -v
+      - name: Check current approvals and metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/scripts/review_routing.py wait
+          python3 -B .github/workflows/scripts/check_pull_request.py --event "$GITHUB_EVENT_PATH"
 
   # Stage 2: AI code review.
   ai-code-review:
     name: AI Code Review (Copilot Gate)
-    needs: [precheck, commit-message-check, pull-request-check]
-    if: github.event_name == 'pull_request'
+    needs: [precheck, commit-message-check]
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     uses: t-head/.github/.github/workflows/ai-code-review.yml@main
     secrets: inherit
 
@@ -54,7 +88,7 @@ jobs:
   human-review:
     name: Human Review Gate
     needs: [ai-code-review]
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)
     uses: t-head/.github/.github/workflows/human-review.yml@main
     secrets: inherit
 
@@ -227,7 +261,8 @@ jobs:
   # Single stable required check for branch rules: passes only when every job
   # in needs succeeded (and actually ran, on pull requests).
   tests-gate:
-    name: sailbandwidth Tests Gate
+    # A skipped draft or metadata-only job must never replace the required hardware verdict.
+    name: ${{ github.event.pull_request.draft && 'No hardware for drafts' || github.event.action == 'edited' && github.event.changes.base == null && 'No hardware for metadata edits' || 'sailbandwidth Tests Gate' }}
     # Add each new required job ID here. If it also runs outside PRs, add it to
     # "Require build and test jobs to succeed" below in the unconditional
     # group. If it is expected to be skipped outside PRs, add it there with the
@@ -239,11 +274,11 @@ jobs:
     needs:
       - precheck              # Secret scan
       - commit-message-check  # Commit message and DCO
-      - pull-request-check    # Pull request description
+      - pull-request-check    # Module approval and live metadata
       - ai-code-review        # AI review
       - human-review          # Human approval
       - build-test            # Build and every testcase from scripts/casecmd.list
-    if: always()
+    if: always() && !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

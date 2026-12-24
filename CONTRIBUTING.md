@@ -148,7 +148,7 @@ git commit -s
 
 This adds: `Signed-off-by: Your Name <your@email.com>`
 
-The precheck rejects every commit whose message does not end with a valid `Signed-off-by: Name <email>` trailer. The email may be a private or anonymous address and is not required to match the commit author; committing with `-s` is the recommended way to add the trailer.
+The trailing `Signed-off-by` block must include the Git author with the same name and email. The DCO checker accepts matching noreply addresses. Verify that both the author and committer email addresses also meet the organization’s separate contribution policy. Use `git commit -s` and check the result. AI tools must never sign or co-author a contribution.
 
 By adding this trailer, the contributor certifies agreement with the Developer Certificate of Origin, Version 1.1:
 
@@ -189,10 +189,15 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
+## Assignments and review requests
+
+See [Contribution workflows](.github/WORKFLOWS.md) for assignments, reviewer selection, required checks and recovery. Require one eligible approval on the current head for both main and release PRs. Workflow and mixed changes use main review. A test owner can approve a PR confined to tests. Authors cannot approve their own work. Confirmed High and Blocker findings must be fixed and verified before merge.
+
 ## Pull Requests
 
 - Pull requests meet the [pull request rules](.agents/skills/sailbandwidth-pull-request/SKILL.md), which define the branches, the title, the description sections, and the merge conditions. After [the pull request template](.github/pull_request_template.md) is present on the default branch, GitHub automatically adds its sections to new pull requests; contributors must replace the placeholders and must not leave the default commit text as the complete description.
-- A pull request is opened as a draft until its validation is complete and is then marked ready for review.
+- Repeat the commit footer’s primary open issue and its exact `Refs` or `Closes` intent under **Related issue**. Additional references are allowed.
+- Open a draft for initial checks. Mark it ready to start AI review and the approval process before hardware tests.
 - Changes in a pull request must not introduce new compiler warnings.
 - A pull request that affects performance, including a change with the commit type `perf`, must include a before-and-after comparison of the results of all testcases on at least one Zhenwu M890 system. The comparison is attached to the associated issue as a table. When Zhenwu 810 or Zhenwu 810E systems are available, the corresponding results from those systems are attached as well.
 - A pull request remains focused on one change. When a change contains independently reviewable parts, it should be split into independently verifiable pull requests; no fixed line-count limit applies.
@@ -217,7 +222,7 @@ python3 -B .github/workflows/scripts/check_pull_request.py \
   --head-ref '<working branch>' --base-ref main --head HEAD --repo OWNER/REPO
 ```
 
-The PR checker parses CommonMark structure so that code examples do not become headings, issue references, or selected change types. With `--event`, CI always verifies the issue numbers from `Related issue` against the base repository at check time. With `--repo`, local validation does the same. Without `--repo`, the local command reports format checks only, not verification of issue state. Failed API requests fail online validation; an open pull request is not accepted as an issue.
+The PR checker parses CommonMark structure so that code examples do not become headings, issue references, or selected change types. With `--event`, CI always verifies the primary issue from `Related issue` against the base repository at check time. With `--repo`, local validation does the same. Without `--repo`, the local command reports format checks only, not verification of issue state. Failed API requests fail online validation; an open pull request is not accepted as an issue.
 
 ## Code Review Process
 
