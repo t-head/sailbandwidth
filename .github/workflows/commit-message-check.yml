@@ -21,10 +21,12 @@ jobs:
       # not a process-enforced gate.
       - name: Check commit messages and DCO sign-offs
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SAILBANDWIDTH_REPO_ROOT: ${{ github.workspace }}
         run: |
+          # The event's base SHA may predate a rebase. Check only commits outside the fetched target.
+          base=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
           status=0
           count=0
           while IFS= read -r commit; do
@@ -32,7 +34,7 @@ jobs:
             if ! PYTHONDONTWRITEBYTECODE=1 python3 .github/workflows/scripts/check_commit_message.py --commit "$commit"; then
               status=1
             fi
-          done < <(git rev-list --reverse "$BASE_SHA..$HEAD_SHA")
+          done < <(git rev-list --reverse "$base..$HEAD_SHA")
           if [ "$count" -eq 0 ]; then
             echo "::error title=Commit message check::no pull request commits found"
             exit 1

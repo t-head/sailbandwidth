@@ -1,15 +1,21 @@
 name: Pull Request Check
 
 on:
-  workflow_call:
+  pull_request:
+    branches: [main, 'release/**']
+    types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
   issues: read
+  pull-requests: read
 
 jobs:
   pull-request-check:
-    name: Pull Request
+    name: PR Metadata
+    concurrency:
+      group: metadata-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
