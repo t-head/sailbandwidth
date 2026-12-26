@@ -25,8 +25,10 @@ This file provides repository-wide instructions for AI coding agents. sailbandwi
 |---|---|
 | [copilot-instructions.md](.github/copilot-instructions.md) | Repository-wide code review instructions read by GitHub Copilot |
 | [pull_request_template.md](.github/pull_request_template.md) | Description template that GitHub applies to new pull requests |
-| [ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/) | Feature, Bug, and Task issue forms that set the issue type |
+| [ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/) | Feature, Bug, Task and Question forms (Question uses Task) |
 | [pr-test-ppu.yml](.github/workflows/pr-test-ppu.yml) | Main check-in workflow that coordinates prechecks, reviews, and PPU tests |
+| [WORKFLOWS.md](.github/WORKFLOWS.md) | Ownership, approval, check-in and rollout instructions |
+| [review-routing.yml](.github/workflows/review-routing.yml) | Assign authors, request reviewers and publish module approval status |
 | [commit-message-check.yml](.github/workflows/commit-message-check.yml) | Commit message and DCO sign-off precheck |
 | [pull-request-check.yml](.github/workflows/pull-request-check.yml) | Pull request precheck |
 | [check_commit_message.py](.github/workflows/scripts/check_commit_message.py) | Commit message and DCO sign-off checker |

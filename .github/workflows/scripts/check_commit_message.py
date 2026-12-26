@@ -37,7 +37,7 @@ EMPTY_SUBJECT_RE = re.compile(r"^[^\s(:]+(?:\([^)]*\))?:\s*$")
 # unprefixed subjects.
 MALFORMED_TYPE_RE = re.compile(r"^[A-Za-z][^\s():]*(?:\([^)]*\))?:(?!//)\S")
 SCOPE_RE = re.compile(r"^[a-z][a-z0-9]*$")
-ISSUE_RE = re.compile(r"^(?:Closes|Refs) #[0-9]+$")
+ISSUE_RE = re.compile(r"^(?:Closes|Refs) #[1-9][0-9]*$")
 ISSUE_KEYWORD_RE = re.compile(
     r"^(?:Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved|Refs|Ref)\b", re.IGNORECASE)
 # A complete-line issue-reference candidate: a keyword followed by a hash token
@@ -140,14 +140,39 @@ def check_body(paragraphs, findings):
             findings.append((7, f"the key feature must not end with a period: {line!r}"))
 
 
-def check_dco(lines):
-    """Check the trailing DCO sign-off block and return requirement 11 findings.
+TOOL_NAMES = {
+    "aider", "chatgpt", "claude ai", "claude code", "coderabbit", "coderabbitai",
+    "copilot", "github copilot", "copilot pull request reviewer", "copilot swe agent",
+    "codex", "openai codex", "cursor", "cursor agent", "gemini cli", "gemini code assist",
+    "qoder", "devin ai", "ai assistant",
+}
+BOT_NAMES = TOOL_NAMES | {"claude", "gemini", "devin"}
+TOOL_EMAILS = {"aider@aider.chat", "noreply@anthropic.com", "noreply@openai.com", "cursoragent@cursor.com"}
 
-    The sign-off certifies the contribution under DCO 1.1. The email may be a
-    private or anonymous address and is not required to match the commit author;
-    only the presence of a well-formed trailing trailer block is enforced.
-    """
+
+def tool_identity(name, email):
+    def matches(value):
+        alias = " ".join(re.sub(r"[-_]+", " ", value.casefold()).split())
+        if alias.endswith("[bot]"):
+            return alias[:-5].strip() in BOT_NAMES
+        return alias in TOOL_NAMES
+
+    address = email.rstrip(">").strip().casefold()
+    login = re.fullmatch(r"(?:[0-9]+\+)?(copilot|[^@]+\[bot\])@users\.noreply\.github\.com", address)
+    return matches(name) or address in TOOL_EMAILS or bool(login and matches(login[1]))
+
+
+def check_dco(lines, author=None):
+    """Match the raw Git author when checking a revision. A message file has no author."""
     findings = []
+    for line in lines:
+        trailer = re.fullmatch(r"\s*(?:Co-authored-by|Signed-off-by):\s*(.*)", line, re.I)
+        if not trailer:
+            continue
+        name, _, email = trailer[1].partition("<")
+        if tool_identity(name, email):
+            findings.append((11, "AI tool identities cannot sign or co-author a contribution"))
+
     trailer_start = len(lines)
     while trailer_start and lines[trailer_start - 1].startswith("Signed-off-by:"):
         trailer_start -= 1
@@ -156,17 +181,20 @@ def check_dco(lines):
         if line.startswith("Signed-off-by:"):
             findings.append((11, f"Signed-off-by trailers must form one contiguous block at the end: {line!r}"))
 
-    signoffs = 0
+    signoffs = set()
     if trailer_start == 0:
         findings.append((11, "the Signed-off-by trailer block must follow a commit title"))
     for line in lines[trailer_start:]:
-        if not SIGNOFF_RE.match(line):
+        match = SIGNOFF_RE.fullmatch(line)
+        if not match:
             findings.append((11, f"the trailer must have the form 'Signed-off-by: Name <email>': {line!r}"))
             continue
-        signoffs += 1
+        signoffs.add(match.groups())
 
     if not signoffs:
         findings.append((11, "the message does not end with a valid Signed-off-by trailer"))
+    elif author is not None and author not in signoffs:
+        findings.append((11, "a Signed-off-by trailer must match the Git author name and email"))
     return sorted(set(findings))
 
 
@@ -207,7 +235,7 @@ def check_content(lines, version, findings):
                 findings.append((14, f"the version {found} does not match {VERSION_SOURCE} ({version})"))
 
 
-def check_message(message, version=None):
+def check_message(message, version=None, *, author=None):
     """Return a list of (requirement, description) findings for a commit message."""
     findings = []
     lines = [line.rstrip() for line in message.splitlines()]
@@ -248,7 +276,7 @@ def check_message(message, version=None):
 
     check_body(body_paragraphs, findings)
     check_footer(footer, findings)
-    findings.extend(check_dco(lines))
+    findings.extend(check_dco(lines, author))
     check_content(lines, version, findings)
     return sorted(set(findings))
 
@@ -301,7 +329,10 @@ def main():
     source.add_argument("--file", help="path of a commit message file")
     args = parser.parse_args()
 
+    author = None
     if args.commit:
+        raw = git("log", "-1", "--format=%an%x00%ae", args.commit)
+        author = tuple(raw.rstrip("\n").split("\0"))
         message = git("log", "-1", "--format=%B", args.commit)
         version = read_version(args.commit)
         label = f"Commit {git('rev-parse', '--short', args.commit).strip()}"
@@ -311,7 +342,7 @@ def main():
         version = read_version()
         label = f"Commit message file {args.file}"
 
-    findings = check_message(message, version)
+    findings = check_message(message, version, author=author)
     if version is None:
         findings.append((14, f"cannot read the project VERSION from {VERSION_SOURCE}"))
     return report(findings, label)

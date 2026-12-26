@@ -45,8 +45,8 @@ The type, the scope, and the body are optional. A scope, when present, contains 
 ### Footer
 
 9. A blank line separates the footer from the optional body. Within the footer, the issue reference is immediately followed by the `Signed-off-by` trailers on the next line, with no blank line between them.
-10. The footer contains one issue reference of the form `Closes #<issue>` or `Refs #<issue>`, referencing an open issue of this repository.
-11. The message ends with at least one trailer of the form `Signed-off-by: Name <email>`. Committing with `git commit -s` using the configured Git identity is the recommended way to add it. The email may be a private or anonymous address and is not required to match the commit author. By adding the trailer, the contributor certifies the contribution under the Developer Certificate of Origin, Version 1.1.
+10. The footer contains one issue reference of the form `Closes #<issue>` or `Refs #<issue>`, referencing an open issue of this repository. Repeat the same line under the pull request’s Related issue heading.
+11. The message ends with at least one trailer of the form `Signed-off-by: Name <email>`. Committing with `git commit -s` using the configured Git identity is the recommended way to add it. At least one sign-off must exactly match the Git author name and email, including when using a noreply address. Never attribute a sign-off or co-authorship to an AI tool. By adding the trailer, the contributor certifies the contribution under the Developer Certificate of Origin, Version 1.1.
 
 ### Content
 

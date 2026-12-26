@@ -4,7 +4,7 @@
 
 ## Related issue
 
-<!-- Reference at least one open issue: Closes #<issue> or Refs #<issue>. -->
+<!-- Repeat the exact Refs or Closes line from the commit footer for the open primary issue. -->
 
 ## Change type
 

@@ -1,0 +1,89 @@
+name: Assign authors and refresh module review
+
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  issues:
+    types: [opened, reopened, transferred, unassigned]
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, unassigned, review_request_removed, edited]
+  workflow_run:
+    workflows: [Review notification]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Open PR number
+        required: true
+        type: number
+
+permissions: {}
+
+# Status contexts are shared by SHA, even across PR numbers. Keep every writer
+# (including scheduled scans) in one queue from the first read through publication.
+concurrency:
+  group: module-review-writers
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  route:
+    if: >-
+      github.repository == 't-head/sailbandwidth' &&
+      github.event_name != 'schedule' && github.event_name != 'workflow_run' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    env:
+      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.number }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+      - name: Fill an empty assignment
+        if: github.event_name == 'issues' || github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/review_routing.py assign
+      - name: Request review and publish Module Review
+        if: >-
+          !cancelled() && steps.checkout.outcome == 'success' &&
+          github.event_name != 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/workflows/scripts/review_routing.py refresh
+
+  recheck:
+    if: github.repository == 't-head/sailbandwidth' && (github.event_name == 'schedule' || github.event_name == 'workflow_run')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+      - name: Refresh verified review notifications without writing assignments or invitations
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/review_routing.py notify
+      - name: Recheck resolved and reopened review threads
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/review_routing.py recheck
