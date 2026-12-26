@@ -30,6 +30,7 @@
 
 std::vector<std::pair<int, int>> generateTestPairs(int worldSize, long long targetNumPairs = -1);
 bool rankDevicesAreDistinct();
+HGresult multinodeStreamSync(HGstream stream);
 
 class MultinodeMemoryAllocation {
  protected:
@@ -117,6 +118,7 @@ class MultinodeDeviceBufferUnicast : public MultinodeDeviceBuffer {
     MultinodeMemoryAllocationUnicast MemoryAllocation;
  public:
     MultinodeDeviceBufferUnicast(size_t bufferSize, int MPI_rank);
+    ~MultinodeDeviceBufferUnicast() override;
 };
 
 // MemcpyBuffer containing memory bound to multicast object

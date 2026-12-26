@@ -16,10 +16,16 @@
  */
 
 #ifdef MULTINODE
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <iomanip>
 #include <memory>
 #include <mpi.h>
 #include <set>
+#include <sstream>
 
+#include "kernels.cuh"
 #include "multinode_memcpy.h"
 #include "pair_schedule.h"
 #include "pair_sample.h"
@@ -259,6 +265,142 @@ void MultinodeDeviceToDeviceBidirTransfer::runSequentialPairs(const std::vector<
             return copyOperation.doMemcpyVector(batchBuffers.srcBuffers, batchBuffers.dstBuffers, splitSizes.size());
         });
     recordStability(totalBandwidthMatrix, copyOperation);
+}
+
+namespace {
+
+// Per-phase unicast fabric buffer for endpoint-disjoint latency pairs. Only the
+// owner and executor of a pair allocate and map the underlying allocation.
+class LatencyPhaseBuffer {
+    std::optional<PairBuffer> pairBuffer;
+ public:
+    LatencyPhaseBuffer(size_t size, int ownerRank, int executorRank, std::vector<Export> &allExports) {
+        Export localExport{};
+        if (ownerRank >= 0) {
+            pairBuffer.emplace(size, ownerRank, executorRank, localExport, static_cast<size_t>(ownerRank));
+        }
+        ASSERT(MPI_Allgather(&localExport, sizeof(Export), MPI_BYTE,
+                             allExports.data(), sizeof(Export), MPI_BYTE, MPI_COMM_WORLD) == MPI_SUCCESS);
+        if (pairBuffer) pairBuffer->mapForOwnerOrExecutor(allExports);
+        ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+    }
+
+    ~LatencyPhaseBuffer() {
+        // Abort immediately on uncoordinated exceptions so teardown cannot deadlock
+        // in MPI_Barrier while other ranks wait in subsequent collectives.
+        if (std::uncaught_exceptions()) {
+            std::fprintf(stderr, "Unrecoverable MPI latency exception on rank %d, testcase=%s\n",
+                         worldRank, currentTestcaseName.c_str());
+            MPI_Abort(MPI_COMM_WORLD, 1);
+            std::exit(1);
+        }
+        ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+    }
+
+    LatencyPhaseBuffer(const LatencyPhaseBuffer &) = delete;
+    LatencyPhaseBuffer &operator=(const LatencyPhaseBuffer &) = delete;
+
+    const PairBuffer &buffer() const {
+        ASSERT(pairBuffer.has_value());
+        return *pairBuffer;
+    }
+};
+
+}  // namespace
+
+void MultinodeDeviceToDeviceLatencySM::runConcurrentPairs(unsigned long long size, PeerValueMatrix<double> &latencyValues) {
+    const auto phases = planAndValidatePairPhases(generateTestPairs(worldSize, gSettings.targetNumPairs), false);
+    if (phases.empty()) return;
+
+    // Pre-allocate before constructing collective phase buffers so a rank-local
+    // allocation failure cannot trigger a destructor barrier out of order.
+    std::vector<Export> allExports(static_cast<size_t>(worldSize));
+    std::vector<unsigned long long> allExecutorAddrs(static_cast<size_t>(worldSize), 0);
+    std::vector<double> allLatencies(static_cast<size_t>(worldSize), 0.0);
+    MemPtrChaseOperation ptrChaseOp(latencyMemAccessCnt, localDevice);
+
+    for (size_t phaseIndex = 0; phaseIndex < phases.size(); ++phaseIndex) {
+        const auto &phase = phases[phaseIndex];
+        int myOwnedPairIdx = -1;
+        int myExecutedPairIdx = -1;
+        std::set<int> usedRanks;
+        for (size_t i = 0; i < phase.size(); ++i) {
+            const int srcRank = phase[i].first;
+            const int peerRank = phase[i].second;
+            ASSERT(srcRank != peerRank);
+            ASSERT(usedRanks.insert(srcRank).second);
+            ASSERT(usedRanks.insert(peerRank).second);
+            if (peerRank == worldRank) myOwnedPairIdx = static_cast<int>(i);
+            if (srcRank == worldRank) myExecutedPairIdx = static_cast<int>(i);
+        }
+        ASSERT(myOwnedPairIdx < 0 || myExecutedPairIdx < 0);
+
+        const int myOwnerRank = myOwnedPairIdx >= 0 ? phase[myOwnedPairIdx].second
+                                                    : (myExecutedPairIdx >= 0 ? phase[myExecutedPairIdx].second : -1);
+        const int myExecutorRank = myOwnedPairIdx >= 0 ? phase[myOwnedPairIdx].first
+                                                       : (myExecutedPairIdx >= 0 ? phase[myExecutedPairIdx].first : -1);
+
+        LatencyPhaseBuffer phaseBuffer(size, myOwnerRank, myExecutorRank, allExports);
+
+        // Fabric allocations are mapped independently per process, so gather each
+        // executor's mapped virtual address before owners initialize next pointers.
+        const unsigned long long localExecutorAddr =
+            myExecutedPairIdx >= 0 ? static_cast<unsigned long long>(phaseBuffer.buffer().getBuffer()) : 0;
+        ASSERT(MPI_Allgather(&localExecutorAddr, 1, MPI_UNSIGNED_LONG_LONG,
+                             allExecutorAddrs.data(), 1, MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD) == MPI_SUCCESS);
+
+        if (myOwnedPairIdx >= 0) {
+            const int srcRank = phase[myOwnedPairIdx].first;
+            const unsigned long long executorBaseAddr = allExecutorAddrs[srcRank];
+            ASSERT(executorBaseAddr != 0);
+            HG_ASSERT(hgCtxSetCurrent(phaseBuffer.buffer().getPrimaryCtx()));
+            HG_ASSERT(initPtrChasingBuffer(HG_STREAM_PER_THREAD,
+                                           phaseBuffer.buffer().getBuffer(),
+                                           static_cast<HGdeviceptr>(executorBaseAddr),
+                                           size,
+                                           strideLen));
+            HG_ASSERT(multinodeStreamSync(HG_STREAM_PER_THREAD));
+        }
+        if (gSettings.verbose && worldRank == 0) {
+            std::ostringstream description;
+            description << "Phase " << (phaseIndex + 1) << "/" << phases.size() << " " << key
+                        << ": " << phase.size() << " pairs\n";
+            for (size_t i = 0; i < phase.size(); ++i) {
+                const int srcRank = phase[i].first;
+                const int peerRank = phase[i].second;
+                description << "  Pair " << i << ": " << peerRank << " -> " << srcRank
+                            << ", executor=" << srcRank << ", owner=" << ppuHostByRank[peerRank] << "/"
+                            << ppuBDFByRank[peerRank] << ", reader=" << ppuHostByRank[srcRank] << "/"
+                            << ppuBDFByRank[srcRank] << '\n';
+            }
+            output->recordPhaseDiagnostics(description.str());
+        }
+
+        // Align all ranks after owner initialization and verbose header logging
+        // immediately before concurrent pointer-chase launches.
+        ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+
+        double localLatencyNs = 0.0;
+        if (myExecutedPairIdx >= 0) {
+            localLatencyNs = ptrChaseOp.doPtrChase(localDevice, phaseBuffer.buffer(),
+                                                   launchPtrChasingKernelSM, multinodeStreamSync);
+        }
+        ASSERT(MPI_Allgather(&localLatencyNs, 1, MPI_DOUBLE,
+                             allLatencies.data(), 1, MPI_DOUBLE, MPI_COMM_WORLD) == MPI_SUCCESS);
+        for (const auto &[srcRank, peerRank] : phase) {
+            latencyValues.value(srcRank, peerRank) = allLatencies[srcRank];
+        }
+
+        if (gSettings.verbose && worldRank == 0) {
+            std::ostringstream results;
+            for (const auto &[srcRank, peerRank] : phase) {
+                results << "  Pair " << peerRank << " -> " << srcRank << ": "
+                        << std::fixed << std::setprecision(2) << allLatencies[srcRank]
+                        << " ns (phase " << (phaseIndex + 1) << ", executor " << srcRank << ")\n";
+            }
+            output->recordPhaseDiagnostics(results.str());
+        }
+    }
 }
 
 #endif  // MULTINODE

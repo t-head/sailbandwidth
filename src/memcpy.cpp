@@ -1207,16 +1207,16 @@ double MemcpyInitiatorTMA::getAdjustedBandwidth(double bandwidth) {
     return bandwidth;
 }
 
-MemPtrChaseOperation::MemPtrChaseOperation(unsigned long long loopCount) : loopCount(loopCount) {
+MemPtrChaseOperation::MemPtrChaseOperation(unsigned long long loopCount, int deviceId) : loopCount(loopCount) {
     hggcDeviceProp prop;
-    HGGC_ASSERT(hggcGetDeviceProperties(&prop, 0));
+    HGGC_ASSERT(hggcGetDeviceProperties(&prop, deviceId));
     smCount = prop.multiProcessorCount;
 }
 
-double MemPtrChaseOperation::doPtrChase(const int srcId, const MemcpyBuffer &peerBuffer, PtrChasingKernel kernel) {
-    double lat = 0.0;
-    lat = latencyPtrChaseKernel(srcId, (void*)peerBuffer.getBuffer(), peerBuffer.getBufferSize(), latencyMemAccessCnt, smCount, kernel);
-    return lat;
+double MemPtrChaseOperation::doPtrChase(const int srcId, const MemcpyBuffer &peerBuffer, PtrChasingKernel kernel,
+                                        StreamSyncFunc streamSync) {
+    return latencyPtrChaseKernel(srcId, (void*)peerBuffer.getBuffer(), peerBuffer.getBufferSize(),
+                                 loopCount, smCount, kernel, streamSync);
 }
 
 size_t MemcpyInitiatorSMReadOnly::getAdjustedCopySize(size_t srcSize, size_t dstSize, HGstream stream, bool) {
