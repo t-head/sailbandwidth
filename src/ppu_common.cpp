@@ -58,6 +58,25 @@ int getDeviceCompCap(int hggcDev) {
     return ccMajor * 10 + ccMinor;
 }
 
+PPU_TYPE getPpuType() {
+    // All devices on a node are assumed to have the same model.
+    unsigned int count = 0;
+    hgmlDevice_t device = nullptr;
+    char name[HGML_DEVICE_NAME_BUFFER_SIZE] = {};
+    if (hgmlDeviceGetCount(&count) != HGML_SUCCESS || count == 0 ||
+        hgmlDeviceGetHandleByIndex(0, &device) != HGML_SUCCESS || !device ||
+        hgmlDeviceGetName(device, name, sizeof(name)) != HGML_SUCCESS ||
+        name[0] == '\0' || name[sizeof(name) - 1] != '\0') {
+        VERBOSE << "[Rank " << worldRank << "] PPU model unknown (HGML lookup failed)\n";
+        return _PPU_UNKNOWN;
+    }
+
+    const auto type = ppuTypeFromName(name);
+    VERBOSE << "[Rank " << worldRank << "] PPU model " << name
+            << (type == _PPU_UNKNOWN ? " (unrecognized)" : "") << '\n';
+    return type;
+}
+
 void setCUMask(int dev, const void* func) {
     if (sm == 89) {
         static std::unordered_map<int, std::unordered_set<const void*>> processed_funcs;

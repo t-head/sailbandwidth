@@ -223,11 +223,13 @@ class MemcpyInitiator {
 };
 
 class MemcpyInitiatorSM : public MemcpyInitiator {
+    const SmCopyUnroll unroll_{};
+
  protected:
     explicit MemcpyInitiatorSM(P2PType type) : MemcpyInitiator(type) {}
 
  public:
-    MemcpyInitiatorSM() : MemcpyInitiator(P2PType::SM) {}
+    explicit MemcpyInitiatorSM(SmCopyUnroll unroll = {}) : MemcpyInitiator(P2PType::SM), unroll_(unroll) {}
 
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels

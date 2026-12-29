@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include <type_traits>
+
 #include "kernels.cuh"
 #include "memcpy.h"
 #if 0
@@ -66,15 +68,15 @@ union Pack128 {
 #define RTMD_PA 1
 #define RTMD_AR 2
 
-#define REPEAT_P2P_BULK(func, ld_cp, st_cp, rmt)                                                        \
-    setCUMask(dev, reinterpret_cast<const void *>(func<ld_cp, st_cp, rmt>));                            \
+#define REPEAT_P2P_BULK(func, ...)                                                                      \
+    setCUMask(dev, reinterpret_cast<const void *>(func<__VA_ARGS__>));                                  \
     if (blocks == -1 || threads == -1) {                                                                \
-        HGGC_ASSERT(hggcOccupancyMaxPotentialBlockSize(&blocks, &threads, func<ld_cp, st_cp, rmt>));    \
+        HGGC_ASSERT(hggcOccupancyMaxPotentialBlockSize(&blocks, &threads, func<__VA_ARGS__>));          \
         blocks = (1024 / blocks) * blocks;                                                              \
         ADJUST_SM_COUNT_FOR_SINGLE_DIE(blocks);                                                         \
     }                                                                                                   \
     for (int r = 0; r < desc.loopCount; r++) {                                                          \
-        func<ld_cp, st_cp, rmt><<<blocks, threads, 0, stream>>>(                                        \
+        func<__VA_ARGS__><<<blocks, threads, 0, stream>>>(                                              \
             (Pack128 *)dst, (Pack128 *)src, desc.copySize / sizeof(Pack128));                           \
     }
 
@@ -319,48 +321,66 @@ inline __device__ void remote_store128(Pack128 *p, Pack128 &v) {
 #define BULK_V4_DATA_SIZE 512
 #define BULK_V4_ELEM_LEN (BULK_V4_DATA_SIZE / 16)
 
-template <int LD_CP, int ST_CP, int RTMD>
-__global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dest,
-                                     Pack128 *__restrict__ src,
-                                     int num_elems) {
-    int warp = threadIdx.x / WARP_SIZE;
-    int nwarps_per_block = blockDim.x / WARP_SIZE;
-    int bid = blockIdx.x;
-    int nblocks = gridDim.x;
-    int loop_size = BULK_V4_ELEM_LEN * nwarps_per_block * nblocks;
-    Pack128 val;
-    int offset = (bid * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
-    while (offset < num_elems) {
-        if (RTMD < 0) {
-            bulk_fetch128<LD_CP>(val, src + offset);
-        } else {
-            remote_fetch128<LD_CP, RTMD>(val, src + offset);
+static __host__ __device__ constexpr bool isSupportedBulkUnroll(int factor) {
+    return factor == 1 || factor == 2 || factor == 4;
+}
+
+// Preserve the release index width for ordinary copies. Grouped tiles need wider offsets.
+template <int UNROLL>
+using BulkIndex = std::conditional_t<UNROLL == 1, int, size_t>;
+
+template <int LD_CP, int ST_CP, int LOAD_ROUTE, int STORE_ROUTE, int UNROLL>
+inline __device__ void copyBulkTiles(Pack128 *__restrict__ dst, const Pack128 *__restrict__ src, BulkIndex<UNROLL> numElems) {
+    static_assert(isSupportedBulkUnroll(UNROLL), "Unsupported bulk copy unroll factor");
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int warpsPerBlock = blockDim.x / WARP_SIZE;
+    const int block = blockIdx.x;
+    const int blocks = gridDim.x;
+    using Index = BulkIndex<UNROLL>;
+    const Index stride = static_cast<Index>(BULK_V4_ELEM_LEN) * warpsPerBlock * blocks;
+    Index offset = (static_cast<Index>(block) * warpsPerBlock + warp) * BULK_V4_ELEM_LEN;
+
+    auto load = [](Pack128 &value, const Pack128 *p) {
+        if constexpr (LOAD_ROUTE < 0) bulk_fetch128<LD_CP>(value, p);
+        else remote_fetch128<LD_CP, LOAD_ROUTE>(value, p);
+    };
+    auto store = [](Pack128 *p, Pack128 &value) {
+        if constexpr (STORE_ROUTE < 0) bulk_store128<ST_CP>(p, value);
+        else remote_store128<ST_CP, STORE_ROUTE>(p, value);
+    };
+
+    // Issue all loads in a complete group before consuming the first result.
+    while (offset + (UNROLL - 1) * stride < numElems) {
+        Pack128 values[UNROLL];
+        #pragma unroll
+        for (int i = 0; i < UNROLL; ++i) {
+            load(values[i], src + offset + i * stride);
         }
-        bulk_store128<ST_CP>(dest + offset, val);
-        offset += loop_size;
+        #pragma unroll
+        for (int i = 0; i < UNROLL; ++i) {
+            store(dst + offset + i * stride, values[i]);
+        }
+        offset += UNROLL * stride;
+    }
+
+    if constexpr (UNROLL > 1) {
+        while (offset < numElems) {
+            Pack128 value;
+            load(value, src + offset);
+            store(dst + offset, value);
+            offset += stride;
+        }
     }
 }
 
-template <int LD_CP, int ST_CP, int RTMD>
-__global__ void copyp2p_store_bulk_v4(Pack128 *__restrict__ dest,
-                                      Pack128 *__restrict__ src,
-                                      int num_elems) {
-    int warp = threadIdx.x / WARP_SIZE;
-    int nwarps_per_block = blockDim.x / WARP_SIZE;
-    int bid = blockIdx.x;
-    int nblocks = gridDim.x;
-    int loop_size = BULK_V4_ELEM_LEN * nwarps_per_block * nblocks;
-    Pack128 val;
-    int offset = (bid * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
-    while (offset < num_elems) {
-        bulk_fetch128<LD_CP>(val, src + offset);
-        if (RTMD < 0) {
-            bulk_store128<ST_CP>(dest + offset, val);
-        } else {
-            remote_store128<ST_CP, RTMD>(dest + offset, val);
-        }
-        offset += loop_size;
-    }
+template <int LD_CP, int ST_CP, int RTMD, int UNROLL = 1>
+__global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dst, Pack128 *__restrict__ src, BulkIndex<UNROLL> numElems) {
+    copyBulkTiles<LD_CP, ST_CP, RTMD, -1, UNROLL>(dst, src, numElems);
+}
+
+template <int LD_CP, int ST_CP, int RTMD, int UNROLL = 1>
+__global__ void copyp2p_store_bulk_v4(Pack128 *__restrict__ dst, Pack128 *__restrict__ src, BulkIndex<UNROLL> numElems) {
+    copyBulkTiles<LD_CP, ST_CP, -1, RTMD, UNROLL>(dst, src, numElems);
 }
 
 __global__ void simpleCopyKernel(unsigned long long loopCount, uint4 *dst, uint4 *src) {
@@ -718,7 +738,7 @@ size_t copyKernelTMA(MemcpyDescriptor &desc) {
     return desc.copySize;
 }
 
-size_t copyKernel(MemcpyDescriptor &desc) {
+size_t copyKernel(MemcpyDescriptor &desc, SmCopyUnroll unroll) {
     HGdevice dev;
     HGcontext ctx;
     HGstream stream = desc.mainstream;
@@ -777,20 +797,37 @@ size_t copyKernel(MemcpyDescriptor &desc) {
 
         return sizeInElement * sizeof(uint4);
     } else {
-        int ldCp = LD_VOLATILE, stCp = ST_VOLATILE, rmtCp = RMT_VOLATILE, rtmd = RTMD_PA;
+        constexpr int ldCp = LD_VOLATILE, stCp = ST_VOLATILE, rmtCp = RMT_VOLATILE;
+        const int route = isLocalCopy ? -1 : (sm < 89 ? RTMD_NORMAL : RTMD_PA);
+        const int requested = isWrite ? unroll.write : unroll.read;
+        ASSERT(isSupportedBulkUnroll(requested));
+        const int factor = (route == RTMD_PA && !gSettings.isSingleDie) ? requested : 1;
 
-        if (isWrite) {
-            int realLdCp = ldCp;
-            int realStCp = isLocalCopy ? stCp : rmtCp;
-            int rmt = (isLocalCopy) ? -1 : ((sm < 89) ? 0 : rtmd);
-
-            SWITCH_P2P_BULK_STORE_KERN(copyp2p_store_bulk_v4, realLdCp, realStCp, rmt)
-        } else {
-            int realLdCp = isLocalCopy ? ldCp : rmtCp;;
-            int realStCp = stCp;
-            int rmt = (isLocalCopy) ? -1 : ((sm < 89) ? 0 : rtmd);
-
-            SWITCH_P2P_BULK_LOAD_KERN(copyp2p_load_bulk_v4, realLdCp, realStCp, rmt)
+        if (factor > 1) ASSERT(route == RTMD_PA);
+        switch (factor) {
+            case 2:
+                if (isWrite) {
+                    REPEAT_P2P_BULK(copyp2p_store_bulk_v4, ldCp, rmtCp, RTMD_PA, 2)
+                } else {
+                    REPEAT_P2P_BULK(copyp2p_load_bulk_v4, rmtCp, stCp, RTMD_PA, 2)
+                }
+                break;
+            case 4:
+                if (isWrite) {
+                    REPEAT_P2P_BULK(copyp2p_store_bulk_v4, ldCp, rmtCp, RTMD_PA, 4)
+                } else {
+                    REPEAT_P2P_BULK(copyp2p_load_bulk_v4, rmtCp, stCp, RTMD_PA, 4)
+                }
+                break;
+            case 1:
+                if (isWrite) {
+                    const int storePolicy = isLocalCopy ? stCp : rmtCp;
+                    SWITCH_P2P_BULK_STORE_KERN(copyp2p_store_bulk_v4, ldCp, storePolicy, route)
+                } else {
+                    const int loadPolicy = isLocalCopy ? ldCp : rmtCp;
+                    SWITCH_P2P_BULK_LOAD_KERN(copyp2p_load_bulk_v4, loadPolicy, stCp, route)
+                }
+                break;
         }
 
         return desc.copySize;
