@@ -252,11 +252,14 @@ class MemcpyInitiator {
 };
 
 class MemcpyInitiatorSM : public MemcpyInitiator {
+    const bool pairRemoteLoads_ = false;
+
  protected:
     explicit MemcpyInitiatorSM(P2PType type) : MemcpyInitiator(type) {}
 
  public:
-    MemcpyInitiatorSM() : MemcpyInitiator(P2PType::SM) {}
+    explicit MemcpyInitiatorSM(bool pairRemoteLoads = false)
+        : MemcpyInitiator(P2PType::SM), pairRemoteLoads_(pairRemoteLoads) {}
 
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels
