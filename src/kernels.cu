@@ -69,17 +69,17 @@ union Pack128 {
 #define RTMD_PA 1
 #define RTMD_AR 2
 
-#define REPEAT_P2P_BULK(func, ld_cp, st_cp, rmt)                                                        \
-    setCUMask(dev, reinterpret_cast<const void *>(func<ld_cp, st_cp, rmt>));                            \
+#define REPEAT_P2P_BULK(func, ...)                                                                      \
+    setCUMask(dev, reinterpret_cast<const void *>(func<__VA_ARGS__>));                                  \
     if (blocks == -1 || threads == -1) {                                                                \
-        HGGC_ASSERT(hggcOccupancyMaxPotentialBlockSize(&blocks, &threads, func<ld_cp, st_cp, rmt>));    \
+        HGGC_ASSERT(hggcOccupancyMaxPotentialBlockSize(&blocks, &threads, func<__VA_ARGS__>));          \
         ASSERT(blocks > 0);                                                                             \
         if (blocks <= 1024) blocks = (1024 / blocks) * blocks;                                          \
         ADJUST_SM_COUNT_FOR_SINGLE_DIE(blocks);                                                         \
     }                                                                                                   \
     ASSERT(blocks > 0 && threads >= WARP_SIZE && threads % WARP_SIZE == 0);                            \
     for (unsigned long long r = 0; r < desc.loopCount; r++) {                                           \
-        func<ld_cp, st_cp, rmt><<<blocks, threads, 0, stream>>>(                                        \
+        func<__VA_ARGS__><<<blocks, threads, 0, stream>>>(                                              \
             (Pack128 *)dst, (Pack128 *)src, desc.copySize / sizeof(Pack128));                           \
     }                                                                                                   \
     HGGC_ASSERT(hggcGetLastError());
@@ -325,7 +325,7 @@ inline __device__ void remote_store128(Pack128 *p, Pack128 &v) {
 #define BULK_V4_DATA_SIZE 512
 #define BULK_V4_ELEM_LEN (BULK_V4_DATA_SIZE / 16)
 
-template <int LD_CP, int ST_CP, int RTMD>
+template <int LD_CP, int ST_CP, int RTMD, bool PAIR_LOADS = false>
 __global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dest,
                                      Pack128 *__restrict__ src,
                                      size_t num_elems) {
@@ -336,6 +336,18 @@ __global__ void copyp2p_load_bulk_v4(Pack128 *__restrict__ dest,
     const size_t loop_size = static_cast<size_t>(BULK_V4_ELEM_LEN) * nwarps_per_block * nblocks;
     Pack128 val;
     size_t offset = (static_cast<size_t>(bid) * nwarps_per_block + warp) * BULK_V4_ELEM_LEN;
+    if constexpr (PAIR_LOADS) {
+        // Issue two independent peer reads before either store. An odd final tile
+        // stays in the original loop, with the same warp and address assignment.
+        while (offset + loop_size < num_elems) {
+            Pack128 first, second;
+            remote_fetch128<LD_CP, RTMD>(first, src + offset);
+            remote_fetch128<LD_CP, RTMD>(second, src + offset + loop_size);
+            bulk_store128<ST_CP>(dest + offset, first);
+            bulk_store128<ST_CP>(dest + offset + loop_size, second);
+            offset += 2 * loop_size;
+        }
+    }
     while (offset < num_elems) {
         if (RTMD < 0) {
             bulk_fetch128<LD_CP>(val, src + offset);
@@ -759,7 +771,7 @@ size_t copyKernelTMA(MemcpyDescriptor &desc) {
     return desc.copySize;
 }
 
-size_t copyKernel(MemcpyDescriptor &desc) {
+size_t copyKernel(MemcpyDescriptor &desc, bool pairRemoteLoads) {
     HGdevice dev;
     HGcontext ctx;
     HGstream stream = desc.mainstream;
@@ -833,7 +845,11 @@ size_t copyKernel(MemcpyDescriptor &desc) {
             int realStCp = stCp;
             int rmt = (isLocalCopy) ? -1 : ((sm < 89) ? 0 : rtmd);
 
-            SWITCH_P2P_BULK_LOAD_KERN(copyp2p_load_bulk_v4, realLdCp, realStCp, rmt)
+            if (pairRemoteLoads && rmt == RTMD_PA && realLdCp == RMT_VOLATILE && realStCp == ST_VOLATILE) {
+                REPEAT_P2P_BULK(copyp2p_load_bulk_v4, RMT_VOLATILE, ST_VOLATILE, RTMD_PA, true)
+            } else {
+                SWITCH_P2P_BULK_LOAD_KERN(copyp2p_load_bulk_v4, realLdCp, realStCp, rmt)
+            }
         }
 
         return desc.copySize;

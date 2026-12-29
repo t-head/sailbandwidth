@@ -28,7 +28,7 @@ size_t writeOnlyKernel(MemcpyDescriptor& desc);
 HGresult verifyWriteOnlyKernel(HGstream stream, HGdeviceptr dstBuffer, size_t numElements,
                                 unsigned int numThreadPerBlock, unsigned int expectedIteration,
                                 HGdeviceptr d_errorCount);
-size_t copyKernel(MemcpyDescriptor &desc);
+size_t copyKernel(MemcpyDescriptor &desc, bool pairRemoteLoads);
 size_t copyKernelSplitWarp(MemcpyDescriptor &desc);
 size_t copyKernelTMA(MemcpyDescriptor &desc);
 size_t multicastCopy(HGdeviceptr dstBuffer, HGdeviceptr srcBuffer, size_t size, HGstream stream, unsigned long long loopCount);
