@@ -24,26 +24,6 @@
 #include "memcpy.h"
 
 namespace {
-// Resolve the model before timing. Runtime ordinals can differ from HGML indices.
-bool useM530PPairedLoads(AccessType accessType) {
-    if (accessType != AccessType::Read || gSettings.useNormalCopy || gSettings.isSingleDie) return false;
-
-    int endpoints = 0;
-    for (int id = 0; id < deviceCount; ++id) {
-        if (!isPpuPairEndpoint(id)) continue;
-
-        hgmlDevice_t device;
-        char name[HGML_DEVICE_NAME_BUFFER_SIZE] = {};
-        if (hgmlDeviceGetHandleByUUID(getDeviceUuidString(id).c_str(), &device) != HGML_SUCCESS ||
-            hgmlDeviceGetName(device, name, sizeof(name)) != HGML_SUCCESS ||
-            std::strncmp(name, "ZW-M530P", sizeof(name)) != 0) {
-            return false;
-        }
-        ++endpoints;
-    }
-    return endpoints >= 2;
-}
-
 int getSingleReadCeSplitCount() {
     if (deviceCount < 2 || !isReadCeSplitEnabled(false)) return 1;
     std::vector<int> deviceIds;
@@ -279,7 +259,7 @@ std::unique_ptr<BufferTypeStrategy> DeviceToDeviceTransfer::createBufferStrategy
 MemcpyInitiator* DeviceToDeviceTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM(useM530PPairedLoads(accessType_));
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;
@@ -438,7 +418,7 @@ std::unique_ptr<BufferTypeStrategy> DeviceToDeviceBidirTransfer::createBufferStr
 MemcpyInitiator* DeviceToDeviceBidirTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM(useM530PPairedLoads(accessType_));
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;
