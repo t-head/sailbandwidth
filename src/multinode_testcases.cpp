@@ -123,7 +123,7 @@ void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long
 MemcpyInitiator* MultinodeDeviceToDeviceTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM();
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;
@@ -236,7 +236,7 @@ void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned
 MemcpyInitiator* MultinodeDeviceToDeviceBidirTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM();
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;

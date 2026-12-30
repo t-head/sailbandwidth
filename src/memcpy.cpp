@@ -1057,7 +1057,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info, size
 }
 
 size_t MemcpyInitiatorSM::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
-    return copyKernel(desc, pairRemoteLoads_);
+    return copyKernel(desc, unroll_);
 }
 
 size_t MemcpyInitiatorSM::getAdjustedCopySize(size_t srcSize, size_t dstSize, HGstream stream, bool use_bulk) {

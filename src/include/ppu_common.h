@@ -32,6 +32,7 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -78,6 +79,37 @@
 
 extern bool ppuVpipeIdEnable;
 
+#define SAILBW_PPU_MODELS(X)                 \
+    X(_PPU_ZW610,    1, "PPU-ZW610")        \
+    X(_PPU_ZW810,    2, "PPU-ZW810")        \
+    X(_PPU_ZW805,    3, "PPU-ZW805")        \
+    X(_PPU_ZW610E,   4, "PPU-ZW610E")       \
+    X(_PPU_ZW810E,   5, "PPU-ZW810E")       \
+    X(_PPU_ZW810_H,  6, "PPU-ZW810-H")      \
+    X(_PPU_ZW805_H,  7, "PPU-ZW805-H")      \
+    X(_ZW_M890P,     8, "ZW-M890P")         \
+    X(_ZW_M890L,     9, "ZW-M890L")         \
+    X(_ZW_M530,     10, "ZW-M530")          \
+    X(_ZW_M530P,    11, "ZW-M530P")
+
+typedef enum : int {
+    _PPU_TYPE_ANY = -1,
+    _PPU_UNKNOWN = 0,
+#define SAILBW_PPU_ENUM(type, id, name) type = id,
+    SAILBW_PPU_MODELS(SAILBW_PPU_ENUM)
+#undef SAILBW_PPU_ENUM
+    _PPU_TYPE_COUNT
+} PPU_TYPE;
+
+constexpr PPU_TYPE ppuTypeFromName(std::string_view name) {
+#define SAILBW_PPU_MATCH(type, id, label) if (name == label) return type;
+    SAILBW_PPU_MODELS(SAILBW_PPU_MATCH)
+#undef SAILBW_PPU_MATCH
+    return _PPU_UNKNOWN;
+}
+
+#undef SAILBW_PPU_MODELS
+
 enum class sailbandwidthIcnRemoteType {
     Unknown = 0,
     DirectPPU,
@@ -123,6 +155,7 @@ class EitTableProvider {
 };
 
 int getDeviceCompCap(int hggcDev = -1);
+PPU_TYPE getPpuType();
 void setCUMask(int dev, const void* func);
 bool getIcnTotalBW(int srcDev, int dstDev, std::string key, int *icnTotalBW, bool isMultiTest,
                    const ReadCeUtilizationPlan &readCePlan = {});

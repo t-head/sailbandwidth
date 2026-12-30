@@ -61,6 +61,7 @@ const unsigned int numThreadPerBlock = 512;
 const unsigned int strideLen = 16; /* cacheLine size 128 Bytes, 16 words */
 const unsigned long latencyMemAccessCnt = 1000000; /* 1M total read accesses to gauge latency */
 extern int sm;
+extern PPU_TYPE ppuType;
 extern int deviceCount;
 
 extern std::string ppuPairUuid0, ppuPairUuid1;
