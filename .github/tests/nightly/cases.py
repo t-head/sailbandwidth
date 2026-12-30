@@ -18,7 +18,9 @@ ENV_KEYS = {"ALIPPU_RESET_CE_MASK", "NCCL_DEBUG", "UMD_PLATFORM_TYPE"}
 FAMILIES = {
     "m890p-functional": ("m890p-cx8", 1, 8),
     "m890p-performance": ("m890p-cx8", 1, 8),
+    "m890p-mpi-functional": ("m890p-cx8", 2, 8),
     "m890p-mpi": ("m890p-cx8", 2, 8),
+    "m890p-mpi-np4": ("m890p-cx8", 2, 2),
     "810e-performance": ("810e-eic", 1, 16),
 }
 SELECTORS = {
@@ -27,7 +29,8 @@ SELECTORS = {
 }
 VPIPE = {"--enableVpipeIdReadOptimize", "--useSingleLinkForIcnRead",
          "--linkId", "--vpipeIdForDie0", "--vpipeIdForDie1"}
-FLAGS = VPIPE | {"--displayUR", "--disableVm", "--enableSplitSizeReadOptimize"}
+FLAGS = VPIPE | {"--displayUR", "--disableVm", "--enableSplitSizeReadOptimize",
+                 "--disablePerformanceCache", "-H", "-v"}
 CSV_FIELDS = ["family", "name", "timeout_seconds", "arguments"]
 DATASETS = ("smoke", "full")
 VPIPE_CASE = ("m890p-functional", "test_op_sailbandwidth_vpipeid")
@@ -81,7 +84,8 @@ def validate_arguments(args):
         if option in seen:
             raise ValueError(f"Repeated benchmark argument: {option}")
         seen.add(option)
-        if option in {"-t", "-i", "--linkId", "--vpipeIdForDie0", "--vpipeIdForDie1"}:
+        if option in {"-t", "-i", "-F", "-P", "--maxConcurrentPairs",
+                      "--linkId", "--vpipeIdForDie0", "--vpipeIdForDie1"}:
             if index == len(args):
                 raise ValueError(f"Missing argument value: {option}")
             value = args[index]
@@ -89,6 +93,12 @@ def validate_arguments(args):
             if option == "-t" and OPERATION.fullmatch(value):
                 operation = value
             elif option == "-i" and re.fullmatch(r"[1-9][0-9]*", value):
+                pass
+            elif option == "-F" and value in {"text", "json", "perf"}:
+                pass
+            elif option == "-P" and value in {"-1", "0", "8", "16"}:
+                pass
+            elif option == "--maxConcurrentPairs" and value in {"0", "1", "2", "4"}:
                 pass
             elif option in VPIPE and re.fullmatch(r"[0-9]+", value):
                 pass
@@ -98,6 +108,8 @@ def validate_arguments(args):
             raise ValueError(f"Unreviewed benchmark argument: {option}")
     if operation is None and args != ["--enableVpipeIdReadOptimize"]:
         raise ValueError("Only the reviewed Vpipe Case may run the default testcase set")
+    if "-P" in args and not operation.startswith("multinode_"):
+        raise ValueError("Pair sampling requires a multinode testcase")
     return operation
 
 
@@ -123,7 +135,7 @@ def make_case(family, name, timeout, arguments):
     pair_function = is_multinode_pair_function_arguments(arguments)
     if not pair_function and bool(operation and operation.startswith("multinode_")) != (FAMILIES[family][1] > 1):
         raise ValueError(f"{name}: benchmark mode does not match requested resources")
-    if operation is None and ((pair_function and family != "m890p-mpi") or
+    if operation is None and ((pair_function and family != "m890p-mpi-functional") or
                               (not pair_function and family != "m890p-functional")):
         raise ValueError(f"{name}: unreviewed default or multinode prefix selection")
     return Case(family, name, timeout, arguments)
@@ -144,6 +156,11 @@ def execution_budget(case):
         if (operation == "device_to_device_latency_sm" or
                 (operation in EIC_SLOW_HOST_COPIES and case.name == f"test_op_{operation}_i_1")):
             return replace(case, timeout=EIC_TIMEOUT_SECONDS)
+    if (case.family in {"m890p-mpi-functional", "m890p-mpi"} and
+            validate_arguments(case.arguments) == "multinode_device_to_device_latency_sm"
+            and case.timeout < EIC_TIMEOUT_SECONDS):
+        # The reviewed 16-rank sequential latency sweep took 572 seconds.
+        return replace(case, timeout=EIC_TIMEOUT_SECONDS)
     return case
 
 
@@ -158,13 +175,17 @@ def smoke_cases(cases):
     # Select representative feature paths by arguments, not generated Case IDs.
     predicates = (
         lambda case, op: bool(VPIPE.intersection(case.arguments)),
-        lambda case, op: op == "host_to_device_memcpy_ce",
-        lambda case, op: op == "device_to_host_memcpy_sm",
+        lambda case, op: case.family in {"m890p-functional", "810e-performance"} and
+        op == "host_to_device_memcpy_ce",
+        lambda case, op: case.family in {"m890p-functional", "810e-performance"} and
+        op == "device_to_host_memcpy_sm",
         lambda case, op: op == "device_to_device_memcpy_read_ce" and
         "--disableVm" not in case.arguments and not VPIPE.intersection(case.arguments),
         lambda case, op: op == "device_to_device_latency_sm",
-        lambda case, op: op == "multinode_device_to_device_memcpy_write_ce",
+        lambda case, op: case.family == "m890p-mpi-functional" and
+        op == "multinode_device_to_device_memcpy_write_ce",
         lambda case, op: op == "multinode_device_to_device_bidirectional_memcpy_read_sm",
+        lambda case, op: case.family == "m890p-mpi-np4" and case.arguments[-2:] == ["-F", "perf"],
     )
     selected = {}
     for predicate in predicates:
@@ -189,18 +210,20 @@ def generate(source, output, dataset):
     for family in catalog["families"]:
         ident = family["id"]
         key = (family["platform"], family["nodes"], family["cards_per_node"])
+        staged_key = (*key, ident)
         if key != FAMILIES.get(ident) or ident in families or not family["cases"]:
             raise ValueError(f"Missing, duplicate, or unsupported family: {ident}")
         families.add(ident)
         env = validate_env(family["env"])
-        group = staged.setdefault((*key, tuple(sorted(env.items()))), [])
+        group = staged.setdefault((*staged_key, tuple(sorted(env.items()))), [])
         group.extend(execution_budget(make_case(ident, name, family["timeout_seconds"], args))
                      for name, args in sorted(family["cases"].items()))
     if families != set(FAMILIES):
         raise ValueError("Incomplete family coverage")
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"format_version": 1, "dataset": dataset, "source_revision": revision, "groups": []}
-    for index, ((platform, nodes, cards, env), cases) in enumerate(sorted(staged.items()), 1):
+    ordered = sorted(staged.items(), key=lambda item: item[0][:3])
+    for index, ((platform, nodes, cards, _, env), cases) in enumerate(ordered, 1):
         if dataset == "smoke":
             cases = smoke_cases(cases)
         group_id = f"{platform}-{nodes}n-g{index:02}"
