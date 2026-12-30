@@ -16,6 +16,21 @@ import smoke_ci
 
 
 class SmokeCI(unittest.TestCase):
+    def test_manual_fulltest_requires_a_bound_successful_producer(self):
+        workflows = cases.ROOT.parent.parent / ".github/workflows"
+        daily = (workflows / "sailbandwidth-daily-test.yml").read_text()
+        build = (workflows / "build-artifactory-ppu.yml").read_text()
+        for name in ("producer_run_id", "producer_run_attempt", "producer_head_sha"):
+            self.assertIn(f"      {name}:\n", daily)
+            self.assertIn(f"inputs.{name}", daily)
+        self.assertIn("github.event_name == 'workflow_dispatch'", daily)
+        self.assertIn("ref: ${{ env.PRODUCER_HEAD }}", daily)
+        self.assertIn('producer.get("head_sha") != os.environ["PRODUCER_HEAD"]', daily)
+        self.assertIn('producer.get("path") != ".github/workflows/build-artifactory-ppu.yml"', daily)
+        self.assertIn('producer.get("conclusion") != "success"', daily)
+        self.assertIn('producer["run_attempt"] < int(os.environ["PRODUCER_ATTEMPT"])', daily)
+        self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", build)
+
     def test_daily_concurrency_keeps_two_pending_producer_completions(self):
         workflow = (cases.ROOT.parent.parent / ".github/workflows/sailbandwidth-daily-test.yml").read_text()
         settings = workflow.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
@@ -111,8 +126,8 @@ class SmokeCI(unittest.TestCase):
             output = Path(tmp) / "selection"
             cases.generate(cases.ROOT / "families.json", output, "smoke")
             rows = smoke_ci.smoke_matrix(output)["include"]
-            self.assertEqual(len(rows), 3)
-            self.assertEqual(sum(row["case_count"] for row in rows), 11)
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(sum(row["case_count"] for row in rows), 12)
             self.assertTrue(all((row["cluster_timeout_minutes"], row["job_timeout_minutes"]) == (90, 115)
                                 for row in rows))
             manifest = cases.load_manifest(output)
@@ -126,19 +141,23 @@ class SmokeCI(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "full dataset"):
                 smoke_ci.smoke_matrix(output)
 
-    def test_full_requires_exact_coverage_and_budgets_without_splitting_allocations(self):
+    def test_full_requires_exact_coverage_and_budgets_with_dedicated_function_and_performance_groups(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "selection"
             cases.generate(cases.ROOT / "families.json", output, "full")
             with self.assertRaisesRegex(ValueError, "full dataset"):
                 smoke_ci.smoke_matrix(output)
             rows = smoke_ci.selection_matrix(output, "full")["include"]
-            self.assertEqual(len(rows), 3)
-            self.assertEqual({(row["platform"], row["nodes"]):
-                              (row["case_count"], row["cluster_timeout_minutes"], row["job_timeout_minutes"])
-                              for row in rows}, {("m890p-cx8", 1): (48, 1440, 1465),
-                                                 ("m890p-cx8", 2): (14, 1440, 1465),
-                                                 ("810e-eic", 1): (37, 1440, 1465)})
+            self.assertEqual(len(rows), 6)
+            observed = {}
+            for row in rows:
+                spec = (row["platform"], row["nodes"], row["cards_per_node"])
+                budget = (row["case_count"], row["cluster_timeout_minutes"], row["job_timeout_minutes"])
+                observed.setdefault(spec, []).append(budget)
+            self.assertEqual(observed, {("m890p-cx8", 1, 8): [(11, 1440, 1465), (46, 1440, 1465)],
+                                        ("m890p-cx8", 2, 2): [(3, 1440, 1465)],
+                                        ("m890p-cx8", 2, 8): [(10, 1440, 1465), (11, 1440, 1465)],
+                                        ("810e-eic", 1, 16): [(37, 1440, 1465)]})
             manifest = cases.load_manifest(output)
             manifest["groups"].pop()
             cases.write_json(output / "groups.json", manifest)
@@ -146,7 +165,7 @@ class SmokeCI(unittest.TestCase):
                 smoke_ci.selection_matrix(output, "full")
 
     def test_public_summary_excludes_details_and_requires_complete_counts(self):
-        summary = {"dataset": "smoke", "platforms": {"m890p-cx8": {"PASSED": 5, "MISSING": 2},
+        summary = {"dataset": "smoke", "platforms": {"m890p-cx8": {"PASSED": 5, "MISSING": 3},
                                                      "810e-eic": {"PASSED": 4}},
                    "unexpected_results": ["diagnostic path"], "source_revision": "source metadata"}
         self.assertEqual(smoke_ci.public_summary(summary), {"dataset": "smoke", "platforms": summary["platforms"],
@@ -159,7 +178,7 @@ class SmokeCI(unittest.TestCase):
             smoke_ci.public_summary(summary)
 
     def test_full_public_summary_counts_not_run_but_does_not_publish_details(self):
-        summary = {"dataset": "full", "platforms": {"m890p-cx8": {"PASSED": 52, "TIMED_OUT": 1, "NOT_RUN": 9},
+        summary = {"dataset": "full", "platforms": {"m890p-cx8": {"PASSED": 71, "TIMED_OUT": 1, "NOT_RUN": 9},
                                                     "810e-eic": {"PASSED": 36, "MISSING": 1}},
                    "unexpected_results": ["diagnostic path"], "source_revision": "source metadata"}
         with self.assertRaisesRegex(ValueError, "smoke platform totals"):
@@ -299,12 +318,14 @@ class SmokeNAS(unittest.TestCase):
                 group = item["id"]
                 with self.subTest(group=group):
                     for rank in range(item["nodes"] - 1):
-                        smoke_ci.record_nas_probe(root, group, rank, 8, dataset="full")
+                        smoke_ci.record_nas_probe(root, group, rank, item["cards_per_node"], dataset="full")
                     rank = item["nodes"] - 1
-                    with self.assertRaisesRegex(ValueError, "sees 2 PPUs; expected 8"):
-                        smoke_ci.record_nas_probe(root, group, rank, 2, dataset="full")
+                    short = item["cards_per_node"] - 1
+                    with self.assertRaisesRegex(ValueError,
+                            f"sees {short} PPUs; expected at least {item['cards_per_node']}"):
+                        smoke_ci.record_nas_probe(root, group, rank, short, dataset="full")
                     cases.write_json(probes / f"{group}-{rank}",
-                                     {"challenge": smoke_ci.read_nas_challenge(root), "devices": 2})
+                                     {"challenge": smoke_ci.read_nas_challenge(root), "devices": short})
                     with self.assertRaisesRegex(ValueError, "PPU inventory"):
                         smoke_ci.verify_nas_probes(root, group, dataset="full")
 
@@ -359,7 +380,7 @@ class SmokeNAS(unittest.TestCase):
             subdir.mkdir(parents=True)
             run_root = subdir / "123-1"
             run_root.write_text("blocks the staged directory")
-            commands = {"mountpoint": "", "git": "case $FAIL_FIXTURE:$1 in ancestry:merge-base|checkout:checkout) fail;; esac",
+            commands = {"mountpoint": "", "curl": "", "git": "case $FAIL_FIXTURE:$1 in ancestry:merge-base|checkout:checkout) fail;; esac",
                         "sha256sum": '[ "$FAIL_FIXTURE" != wheel ] || fail'}
             for name, body in commands.items():
                 command = base / name
@@ -377,6 +398,8 @@ class SmokeNAS(unittest.TestCase):
                        SMOKE_NAS_SUBDIR=subdir.name, SMOKE_KEY="123-1",
                        WORKER_NAS_MOUNT=str(mount), RUNNER_TEMP=str(base), PRODUCER_RUN="10", PRODUCER_ATTEMPT="1",
                        PRODUCER_HEAD="revision", XLSXWRITER_SHA256="hash", XLSXWRITER_WHEEL="xlsxwriter.whl")
+            env.update(GITHUB_API_URL="https://api.github.com", GITHUB_REPOSITORY="t-head/sailbandwidth",
+                       PRODUCER_TOKEN="test-token")
             for stage, failure, label in (
                 ("stage", "restore", "producer handoff and archive SHA-256 verification"),
                 ("stage", "ancestry", "producer revision ancestry verification"),
@@ -409,7 +432,7 @@ class SmokeNAS(unittest.TestCase):
                 smoke_ci.write_nas_challenge(root)
             counts = smoke_ci.nas_probe_slots(root)
             slots = sorted(counts)
-            self.assertEqual(len(slots), 4)
+            self.assertEqual(len(slots), 9)
             for group, rank in slots[:-1]:
                 smoke_ci.record_nas_probe(root, group, rank, counts[group, rank])
             group, rank = slots[-1]
@@ -439,7 +462,8 @@ class SmokeNAS(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "full dataset"):
                 smoke_ci.nas_probe_slots(root)
             slots = smoke_ci.nas_probe_slots(root, dataset="full")
-            self.assertEqual(len(slots), 4)
+            self.assertEqual(len(slots), 9)
             for group, rank in slots:
-                smoke_ci.record_nas_probe(root, group, rank, slots[group, rank], dataset="full")
+                visible = 8 if slots[group, rank] == 2 else slots[group, rank]
+                smoke_ci.record_nas_probe(root, group, rank, visible, dataset="full")
             smoke_ci.verify_nas_probes(root, dataset="full")

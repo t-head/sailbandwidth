@@ -406,7 +406,9 @@ jobs:
       sdk_url: ${{ matrix.sdk_url }}
       sdk_name: ${{ matrix.sdk_name }}
       pkg_name: ${{ matrix.pkg_name }}
-      DAILY_HANDOFF: ${{ github.event_name == 'schedule' && github.repository == 't-head/sailbandwidth' && matrix.os == 'ubuntu2404' && matrix.hggcrt == '13' }}
+      # A manual build only creates the immutable handoff. The daily workflow's
+      # explicit workflow_dispatch inputs decide whether it starts a fulltest.
+      DAILY_HANDOFF: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository == 't-head/sailbandwidth' && matrix.os == 'ubuntu2404' && matrix.hggcrt == '13' }}
       # Passed to build.sh as --cpu_num; 0 means "as many make jobs as cores", which keeps the
       # 8 vCPU runner busy without the unbounded `make -j` fallback build.sh uses otherwise.
       cpu: ${{ inputs.cpu_num || '0' }}

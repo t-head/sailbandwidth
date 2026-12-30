@@ -7,6 +7,21 @@ on:
     workflows: [build_artifactory]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      producer_run_id:
+        description: 'Successful build_artifactory Run ID with an immutable Ubuntu 24.04 / HGGCRT 13 fulltest handoff'
+        required: true
+        type: string
+      producer_run_attempt:
+        description: 'Producer attempt that owns the handoff and release artifacts'
+        required: true
+        type: string
+        default: '1'
+      producer_head_sha:
+        description: 'Full producer head SHA; verified against the GitHub Run API and immutable handoff'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,7 +31,7 @@ permissions:
 # for its 24-hour PPU allocation. Do not overlap separate daily test runs.
 concurrency:
   group: >-
-    sailbandwidth-daily-test-${{ github.repository }}-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.conclusion }}
+    sailbandwidth-daily-test-${{ github.repository }}-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.conclusion }}-${{ github.event_name }}
   queue: max
 
 env:
@@ -24,9 +39,9 @@ env:
   # the installed SDK against the producer handoff before starting any Case.
   DAILY_RUNTIME_IMAGE: download.t-head.cn/docker_release/ppu@sha256:d7acc2a61efbf9616a8fcdcba0c2506c18a8885ee26b7372d27e12bab94da304
   SMOKE_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
-  PRODUCER_RUN: ${{ github.event.workflow_run.id }}
-  PRODUCER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-  PRODUCER_HEAD: ${{ github.event.workflow_run.head_sha }}
+  PRODUCER_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.producer_run_id || github.event.workflow_run.id }}
+  PRODUCER_ATTEMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.producer_run_attempt || github.event.workflow_run.run_attempt }}
+  PRODUCER_HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.producer_head_sha || github.event.workflow_run.head_sha }}
   XLSXWRITER_WHEEL: xlsxwriter-3.2.9-py3-none-any.whl
   XLSXWRITER_SHA256: 9a5db42bc5dff014806c58a20b9eae7322a134abb6fce3c92c181bfb275ec5b3
 
@@ -35,11 +50,12 @@ jobs:
     name: Verify the reporting wheel on CPU
     if: >-
       github.repository == 't-head/sailbandwidth' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.event == 'schedule' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.path == '.github/workflows/build-artifactory-ppu.yml'
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.event == 'schedule' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/build-artifactory-ppu.yml'))
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 15
     steps:
@@ -79,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.PRODUCER_HEAD }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download the producer attempt's handoff
@@ -104,6 +120,8 @@ jobs:
       - id: stage
         name: Verify producer identity and generate the full NAS selection
         shell: bash
+        env:
+          PRODUCER_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           exec 3>&2
@@ -121,6 +139,30 @@ jobs:
           wheel="$RUNNER_TEMP/sailbandwidth-report-deps/$XLSXWRITER_WHEEL"
           verified="$private_stage/verified"
           mkdir -- "$verified"
+          phase='producer GitHub Run identity verification'
+          curl --fail --silent --show-error --proto '=https' \
+            --header "Authorization: Bearer $PRODUCER_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$PRODUCER_RUN" \
+            --output "$private_stage/producer.json"
+          python3 -S -B - "$private_stage/producer.json" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              producer = json.load(stream)
+          if (producer.get("repository", {}).get("full_name") != os.environ["GITHUB_REPOSITORY"] or
+                  producer.get("path") != ".github/workflows/build-artifactory-ppu.yml" or
+                  producer.get("event") not in ("schedule", "workflow_dispatch") or
+                  producer.get("conclusion") != "success" or
+                  producer.get("head_sha") != os.environ["PRODUCER_HEAD"] or
+                  not re.fullmatch(r"[0-9a-f]{40}", os.environ["PRODUCER_HEAD"]) or
+                  not isinstance(producer.get("run_attempt"), int) or
+                  producer["run_attempt"] < int(os.environ["PRODUCER_ATTEMPT"])):
+              raise ValueError("Producer Run, attempt, head SHA or build workflow identity is invalid")
+          PY
           phase='producer handoff and archive SHA-256 verification'
           observed=$(python3 -S -B tests/nightly/daily_handoff.py restore \
             --archive "$archive" --metadata "$metadata" --run-id "$PRODUCER_RUN" \
