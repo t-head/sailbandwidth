@@ -23,12 +23,22 @@
 
 const unsigned long long DEFAULT_SPIN_KERNEL_TIMEOUT_MS = 10000ULL;   // 10 seconds
 
+struct SmCopyUnroll {
+    int read = 1;
+    int write = 1;
+};
+
+constexpr SmCopyUnroll selectSmPeerCopyUnroll(PPU_TYPE type) {
+    if (type == _ZW_M530P) return {2, 1};
+    return {};
+}
+
 size_t readOnlyKernel(MemcpyDescriptor& desc, HGdeviceptr verificationBuffer);
 size_t writeOnlyKernel(MemcpyDescriptor& desc);
 HGresult verifyWriteOnlyKernel(HGstream stream, HGdeviceptr dstBuffer, size_t numElements,
                                 unsigned int numThreadPerBlock, unsigned int expectedIteration,
                                 HGdeviceptr d_errorCount);
-size_t copyKernel(MemcpyDescriptor &desc);
+size_t copyKernel(MemcpyDescriptor &desc, SmCopyUnroll unroll);
 size_t copyKernelSplitWarp(MemcpyDescriptor &desc);
 size_t copyKernelTMA(MemcpyDescriptor &desc);
 size_t multicastCopy(HGdeviceptr dstBuffer, HGdeviceptr srcBuffer, size_t size, HGstream stream, unsigned long long loopCount);

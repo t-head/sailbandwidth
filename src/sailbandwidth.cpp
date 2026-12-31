@@ -37,6 +37,7 @@ std::string ppuPairUuid0, ppuPairUuid1;
 int ppuPairDev0 = -1, ppuPairDev1 = -1;
 
 int sm;
+PPU_TYPE ppuType = _PPU_UNKNOWN;
 int deviceCount;
 bool shouldOutput = true;
 
@@ -660,6 +661,16 @@ int main(int argc, char **argv) {
     }
 
     sm = getDeviceCompCap();
+    ppuType = getPpuType();
+    if (gSettings.verbose) {
+        if (gSettings.useNormalCopy) {
+            VERBOSE << "[Rank " << worldRank << "] SM peer bulk copy disabled (--useNormalCopy)\n";
+        } else {
+            const auto unroll = sm >= 89 && !gSettings.isSingleDie ? selectSmPeerCopyUnroll(ppuType) : SmCopyUnroll{};
+            VERBOSE << "[Rank " << worldRank << "] SM peer bulk unroll read=" << unroll.read
+                    << " write=" << unroll.write << '\n';
+        }
+    }
 
     if (testcasePrefixes.size() > 0) {
         testcasesToRun = expandTestcases(testcases, testcasePrefixes);

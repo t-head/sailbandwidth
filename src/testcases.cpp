@@ -241,7 +241,7 @@ std::unique_ptr<BufferTypeStrategy> DeviceToDeviceTransfer::createBufferStrategy
 MemcpyInitiator* DeviceToDeviceTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM();
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;
@@ -366,7 +366,7 @@ std::unique_ptr<BufferTypeStrategy> DeviceToDeviceBidirTransfer::createBufferStr
 MemcpyInitiator* DeviceToDeviceBidirTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
-        case CopyInitiator::SM:  return new MemcpyInitiatorSM();
+        case CopyInitiator::SM:  return new MemcpyInitiatorSM(selectSmPeerCopyUnroll(ppuType));
         case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
     }
     return nullptr;
