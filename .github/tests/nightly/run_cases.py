@@ -125,7 +125,10 @@ def run_group(group, cases, env, launcher, binary, output, build):
                           "returncode": None, "duration_seconds": 0, "build": build, "metric_count": 0}
                 write_json(result_dir / "result.json", result)
             else:
-                result = execute_case(case, group, env, [*launcher, str(binary), *case.arguments, "-F", "perf"],
+                arguments = list(case.arguments)
+                if "-F" not in arguments:
+                    arguments += ["-F", "perf"]
+                result = execute_case(case, group, env, [*launcher, str(binary), *arguments],
                                       result_dir, build)
                 # An execution error can mean local cleanup itself timed out.
                 # A stopped MPI launcher also cannot prove the remote ranks stopped.

@@ -14,8 +14,10 @@ from cases import SELECTORS, load_group, load_manifest, read_json
 from report import RECORDED
 
 
-SMOKE_GROUPS = {("810e-eic", 1, 16): 4, ("m890p-cx8", 1, 8): 5, ("m890p-cx8", 2, 8): 2}
-FULL_GROUPS = {("810e-eic", 1, 16): 37, ("m890p-cx8", 1, 8): 48, ("m890p-cx8", 2, 8): 14}
+SMOKE_GROUPS = {("810e-eic", 1, 16): [4], ("m890p-cx8", 1, 8): [3, 2],
+                ("m890p-cx8", 2, 8): [1, 1], ("m890p-cx8", 2, 2): [1]}
+FULL_GROUPS = {("810e-eic", 1, 16): [37], ("m890p-cx8", 1, 8): [11, 46],
+               ("m890p-cx8", 2, 8): [10, 11], ("m890p-cx8", 2, 2): [3]}
 DATASET_GROUPS = {"smoke": SMOKE_GROUPS, "full": FULL_GROUPS}
 SMOKE_CLUSTER_MINUTES = 90
 FULL_CLUSTER_MINUTES = 24 * 60
@@ -34,11 +36,11 @@ def selection_matrix(selection, dataset):
         group, _, cases = load_group(selection / item["id"])
         spec = (group["platform"], group["nodes"], group["cards_per_node"])
         platform, nodes, _ = spec
-        if (spec in resources or spec not in DATASET_GROUPS[dataset] or
+        if (spec not in DATASET_GROUPS[dataset] or
                 group["node_selector"] != SELECTORS[platform] or
                 group["rack_policy"] != ("same" if nodes == 2 else "")):
             raise ValueError(f"Unexpected {dataset} allocation or rack policy")
-        resources[spec] = len(cases)
+        resources.setdefault(spec, []).append(len(cases))
         budget = FULL_CLUSTER_MINUTES if dataset == "full" else SMOKE_CLUSTER_MINUTES
         rows.append(dict(group, cluster_timeout_minutes=budget, job_timeout_minutes=budget + JOB_HEADROOM_MINUTES))
     if resources != DATASET_GROUPS[dataset]:
@@ -87,8 +89,8 @@ def record_nas_probe(root, group, rank, devices, *, dataset="smoke"):
     expected = nas_probe_slots(root, dataset=dataset).get((group, rank))
     if expected is None:
         raise ValueError(f"Unexpected {dataset} NAS probe group or worker rank")
-    if type(devices) is not int or devices != expected:
-        raise ValueError(f"Worker runtime sees {devices} PPUs; expected {expected}")
+    if type(devices) is not int or devices < expected:
+        raise ValueError(f"Worker runtime sees {devices} PPUs; expected at least {expected}")
     payload = {"challenge": read_nas_challenge(root), "devices": devices}
     with (root / NAS_PROBES / f"{group}-{rank}").open("x", encoding="ascii") as handle:
         json.dump(payload, handle)
@@ -111,7 +113,9 @@ def verify_nas_probes(root, only_group=None, *, dataset="smoke"):
         if entry.is_symlink() or not entry.is_file():
             raise ValueError(f"Invalid NAS probe for {name}")
         payload = read_json(entry)
-        if payload != {"challenge": token, "devices": cards} or type(payload.get("devices")) is not int:
+        if (not isinstance(payload, dict) or set(payload) != {"challenge", "devices"} or
+                payload["challenge"] != token or
+                type(payload["devices"]) is not int or payload["devices"] < cards):
             raise ValueError(f"Wrong NAS challenge response or PPU inventory for {name}")
 
 
@@ -119,8 +123,8 @@ def public_summary(summary, *, dataset="smoke"):
     """Publish only platform counters, not raw logs, case details or paths."""
     platforms = summary["platforms"]
     expected = {}
-    for (platform, _, _), count in DATASET_GROUPS[dataset].items():
-        expected[platform] = expected.get(platform, 0) + count
+    for (platform, _, _), counts in DATASET_GROUPS[dataset].items():
+        expected[platform] = expected.get(platform, 0) + sum(counts)
     if summary["dataset"] != dataset or set(platforms) != set(expected):
         raise ValueError(f"Expected complete {dataset} platform totals")
     allowed_statuses = RECORDED | {"MISSING", "INVALID_RESULT"}

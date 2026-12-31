@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "source_revision": "bffb61f02c20d1a2949e51814bc4adddcd6be123",
+  "source_revision": "397813a7f460944533aa831d50d6de28685d86a6",
   "families": [
     {
       "id": "m890p-functional",
@@ -14,6 +14,40 @@
         "UMD_PLATFORM_TYPE": "1"
       },
       "cases": {
+        "test_op_device_to_device_bidirectional_memcpy_write_ce_v_disablepc": [
+          "-t",
+          "device_to_device_bidirectional_memcpy_write_ce",
+          "-v",
+          "--disablePerformanceCache"
+        ],
+        "test_op_device_to_device_memcpy_write_ce_f_json": [
+          "-t",
+          "device_to_device_memcpy_write_ce",
+          "-F",
+          "json"
+        ],
+        "test_op_device_to_device_memcpy_write_ce_f_perf": [
+          "-t",
+          "device_to_device_memcpy_write_ce",
+          "-F",
+          "perf"
+        ],
+        "test_op_device_to_device_memcpy_write_ce_f_text": [
+          "-t",
+          "device_to_device_memcpy_write_ce",
+          "-F",
+          "text"
+        ],
+        "test_op_device_to_host_memcpy_sm_h": [
+          "-t",
+          "device_to_host_memcpy_sm",
+          "-H"
+        ],
+        "test_op_host_to_device_memcpy_ce_h": [
+          "-t",
+          "host_to_device_memcpy_ce",
+          "-H"
+        ],
         "test_op_sailbandwidth_singlelink_linkid_1": [
           "-t",
           "device_to_device_memcpy_read_ce",
@@ -140,6 +174,18 @@
           "device_local_copy",
           "-i",
           "1"
+        ],
+        "test_op_device_local_copy_sm": [
+          "-t",
+          "device_local_copy_sm"
+        ],
+        "test_op_device_local_read_sm": [
+          "-t",
+          "device_local_read_sm"
+        ],
+        "test_op_device_local_write_sm": [
+          "-t",
+          "device_local_write_sm"
         ],
         "test_op_device_to_device_bidirectional_memcpy_read_ce_s_true_i_1": [
           "-t",
@@ -337,7 +383,7 @@
       }
     },
     {
-      "id": "m890p-mpi",
+      "id": "m890p-mpi-functional",
       "platform": "m890p-cx8",
       "nodes": 2,
       "cards_per_node": 8,
@@ -348,6 +394,46 @@
         "UMD_PLATFORM_TYPE": "1"
       },
       "cases": {
+        "test_op_multinode_device_to_device_bidirectional_memcpy_write_ce_v_disablepc": [
+          "-t",
+          "multinode_device_to_device_bidirectional_memcpy_write_ce",
+          "-v",
+          "--disablePerformanceCache"
+        ],
+        "test_op_multinode_device_to_device_latency_sm_maxconcurrentpairs_0_p16": [
+          "-t",
+          "multinode_device_to_device_latency_sm",
+          "--maxConcurrentPairs",
+          "0",
+          "-P",
+          "16"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_v": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-v"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_v_p0": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-v",
+          "-P",
+          "0"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_v_p8": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-v",
+          "-P",
+          "8"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_v_pneg1": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-v",
+          "-P",
+          "-1"
+        ],
         "test_op_multinode_maxconcurrentpairs_0_v": [
           "-p",
           "multinode",
@@ -375,7 +461,21 @@
           "--maxConcurrentPairs",
           "4",
           "-v"
-        ],
+        ]
+      }
+    },
+    {
+      "id": "m890p-mpi",
+      "platform": "m890p-cx8",
+      "nodes": 2,
+      "cards_per_node": 8,
+      "timeout_seconds": 300,
+      "env": {
+        "ALIPPU_RESET_CE_MASK": "1",
+        "NCCL_DEBUG": "INFO",
+        "UMD_PLATFORM_TYPE": "1"
+      },
+      "cases": {
         "test_sailbandwidth_perf_device_to_device_all_from_one_read_sm_ranks_16_nnodes2": [
           "-t",
           "multinode_device_to_device_all_from_one_read_sm",
@@ -418,6 +518,10 @@
           "1",
           "--displayUR"
         ],
+        "test_sailbandwidth_perf_device_to_device_latency_sm_ranks_16_nnodes2": [
+          "-t",
+          "multinode_device_to_device_latency_sm"
+        ],
         "test_sailbandwidth_perf_device_to_device_memcpy_read_ce_ranks_16_nnodes2": [
           "-t",
           "multinode_device_to_device_memcpy_read_ce",
@@ -445,6 +549,38 @@
           "-i",
           "1",
           "--displayUR"
+        ]
+      }
+    },
+    {
+      "id": "m890p-mpi-np4",
+      "platform": "m890p-cx8",
+      "nodes": 2,
+      "cards_per_node": 2,
+      "timeout_seconds": 300,
+      "env": {
+        "ALIPPU_RESET_CE_MASK": "1",
+        "NCCL_DEBUG": "INFO",
+        "UMD_PLATFORM_TYPE": "1"
+      },
+      "cases": {
+        "test_op_multinode_device_to_device_memcpy_write_ce_np4_f_json": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-F",
+          "json"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_np4_f_perf": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-F",
+          "perf"
+        ],
+        "test_op_multinode_device_to_device_memcpy_write_ce_np4_f_text": [
+          "-t",
+          "multinode_device_to_device_memcpy_write_ce",
+          "-F",
+          "text"
         ]
       }
     },

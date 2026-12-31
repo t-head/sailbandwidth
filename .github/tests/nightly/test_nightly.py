@@ -61,7 +61,7 @@ def build_fixture(root, script, link=False):
 
 class SelectionTests(unittest.TestCase):
     def test_exact_groups_and_case_identity(self):
-        for dataset, expected in (("full", [37, 48, 14]), ("smoke", [4, 5, 2])):
+        for dataset, expected in (("full", [37, 11, 46, 3, 10, 11]), ("smoke", [4, 3, 2, 1, 1, 1])):
             with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp) / "selection"
                 manifest = cases.generate(cases.ROOT / "families.json", root, dataset)
@@ -81,6 +81,11 @@ class SelectionTests(unittest.TestCase):
                 expected_budgets = {("810e-performance", "test_op_device_to_device_latency_sm_i_1", 1200)}
                 if dataset == "full":
                     expected_budgets.add((*cases.VPIPE_CASE, 1200))
+                    expected_budgets.add((
+                        "m890p-mpi-functional",
+                        "test_op_multinode_device_to_device_latency_sm_maxconcurrentpairs_0_p16", 1200))
+                    expected_budgets.add(("m890p-mpi",
+                                          "test_sailbandwidth_perf_device_to_device_latency_sm_ranks_16_nnodes2", 1200))
                     expected_budgets.update(("810e-performance", name, 1200) for name in (
                         "test_op_all_to_host_bidirectional_memcpy_ce_i_1",
                         "test_op_all_to_host_memcpy_ce_i_1",
@@ -95,7 +100,7 @@ class SelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "selection"
             manifest = cases.generate(cases.ROOT / "families.json", root, "full")
-            group = next(row for row in manifest["groups"] if row["nodes"] == 2)
+            group = next(row for row in manifest["groups"] if row["nodes"] == 2 and row["cards_per_node"] == 8)
             _, _, selected = cases.load_group(root / group["id"])
             observed = {case.name: case.arguments for case in selected
                         if case.name.startswith("test_op_multinode_maxconcurrentpairs_")}
@@ -103,11 +108,43 @@ class SelectionTests(unittest.TestCase):
                         ["-p", "multinode", "--maxConcurrentPairs", limit, "-v"]
                         for limit in ("0", "1", "2", "4")}
             self.assertEqual(observed, expected)
-            self.assertEqual(group["case_count"], 14)
+            self.assertEqual(group["case_count"], 10)
         for limit in ("-1", "3", "8"):
             with self.subTest(limit=limit), self.assertRaises(ValueError):
-                cases.make_case("m890p-mpi", "invalid_pair_limit", 300,
+                cases.make_case("m890p-mpi-functional", "invalid_pair_limit", 300,
                                 ["-p", "multinode", "--maxConcurrentPairs", limit, "-v"])
+
+    def test_shm_alignment_cases_and_np4_allocation(self):
+        expected = set('''
+            test_op_device_to_device_bidirectional_memcpy_write_ce_v_disablepc
+            test_op_device_to_device_memcpy_write_ce_f_json
+            test_op_device_to_device_memcpy_write_ce_f_perf
+            test_op_device_to_device_memcpy_write_ce_f_text
+            test_op_device_to_host_memcpy_sm_h
+            test_op_host_to_device_memcpy_ce_h
+            test_op_multinode_device_to_device_bidirectional_memcpy_write_ce_v_disablepc
+            test_op_multinode_device_to_device_latency_sm_maxconcurrentpairs_0_p16
+            test_op_multinode_device_to_device_memcpy_write_ce_v
+            test_op_multinode_device_to_device_memcpy_write_ce_v_p0
+            test_op_multinode_device_to_device_memcpy_write_ce_v_p8
+            test_op_multinode_device_to_device_memcpy_write_ce_v_pneg1
+            test_op_multinode_device_to_device_memcpy_write_ce_np4_f_json
+            test_op_multinode_device_to_device_memcpy_write_ce_np4_f_perf
+            test_op_multinode_device_to_device_memcpy_write_ce_np4_f_text
+            test_op_device_local_copy_sm
+            test_op_device_local_read_sm
+            test_op_device_local_write_sm
+            test_sailbandwidth_perf_device_to_device_latency_sm_ranks_16_nnodes2
+        '''.split())
+        catalog = cases.read_json(cases.ROOT / "families.json")
+        observed = {name for family in catalog["families"] for name in family["cases"]}
+        self.assertTrue(expected <= observed)
+        np4 = next(family for family in catalog["families"] if family["id"] == "m890p-mpi-np4")
+        self.assertEqual((np4["platform"], np4["nodes"], np4["cards_per_node"]), ("m890p-cx8", 2, 2))
+        self.assertEqual(len(np4["cases"]), 3)
+        for name, args in np4["cases"].items():
+            self.assertEqual(args[:2], ["-t", "multinode_device_to_device_memcpy_write_ce"])
+            self.assertEqual(args[2], "-F")
 
     def test_eic_execution_budget_does_not_reduce_source_timeout(self):
         for op in (LATENCY, "all_to_host_memcpy_ce"):
@@ -241,13 +278,37 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(dropped), len(complete) - 8)
         self.assertEqual(performance.interpret_case([*lines, *dropped], 0, case, group)[0], "INVALID_OUTPUT")
 
+    def test_json_and_text_outputs_require_complete_real_matrices(self):
+        operation = "multinode_device_to_device_memcpy_write_ce"
+        group = {"platform": "m890p-cx8", "nodes": 2, "cards_per_node": 2}
+        grid = '[["N/A", "12.5", "12.5", "12.5"], ["12.5", "N/A", "12.5", "12.5"], '
+        grid += '["12.5", "12.5", "N/A", "12.5"], ["12.5", "12.5", "12.5", "N/A"]]'
+        for output_format in ("json", "text"):
+            case = cases.make_case("m890p-mpi-np4", f"fixture_{output_format}", 300,
+                                   ["-t", operation, "-F", output_format])
+            if output_format == "json":
+                valid = ('{"sailbandwidth":{"testcases":[{"name":"' + operation +
+                         '","status":"Passed","bandwidth_matrix":' + grid + '}]} }')
+                missing = valid.replace('"12.5"', '"N/A"', 1)
+            else:
+                valid = (f"Running {operation}.\n0 N/A 12.5 12.5 12.5\n1 12.5 N/A 12.5 12.5\n"
+                         "2 12.5 12.5 N/A 12.5\n3 12.5 12.5 12.5 N/A\n")
+                missing = valid.replace("0 N/A 12.5", "0 N/A N/A")
+            with self.subTest(output_format=output_format):
+                status, _, metrics = performance.interpret_case(io.StringIO(valid), 0, case, group)
+                self.assertEqual(status, "PASSED")
+                self.assertEqual(len(metrics), 12)
+                self.assertEqual(performance.interpret_case(io.StringIO(missing), 0, case, group)[0],
+                                 "INVALID_OUTPUT")
+
     def test_mpi_requires_all_directed_pairs_and_runtime_inventory(self):
         op = "multinode_device_to_device_memcpy_write_ce"
         case = cases.make_case("m890p-mpi", "fixture", 300, ["-t", op])
         group = {"platform": "m890p-cx8", "nodes": 2, "cards_per_node": 8}
         pairs = [record(op, f"PPU{src}/PPU{dst}") for src in range(16) for dst in range(16) if src != dst]
         self.assertEqual(len(pairs), 240)
-        for devices, cells, status in ((8, pairs, "PASSED"), (8, pairs[:-1], "INVALID_OUTPUT"),
+        for devices, cells, status in ((8, pairs, "PASSED"), (16, pairs, "PASSED"),
+                                       (8, pairs[:-1], "INVALID_OUTPUT"),
                                        (8, pairs[:1], "INVALID_OUTPUT"), (2, pairs, "INVALID_OUTPUT")):
             with self.subTest(devices=devices, cells=len(cells)):
                 self.assertEqual(performance.interpret_case([f"Devices: {devices}", *cells, performance.PASS],
@@ -259,6 +320,37 @@ class ParserTests(unittest.TestCase):
             self.assertEqual(performance.interpret_case(output, 0, local, allocation)[0], "PASSED")
             output[0] = "Devices: 2"
             self.assertEqual(performance.interpret_case(output, 0, local, allocation)[0], "INVALID_OUTPUT")
+
+    def test_pair_sampling_validates_the_selected_directed_pairs(self):
+        operation = "multinode_device_to_device_memcpy_write_ce"
+        group = {"platform": "m890p-cx8", "nodes": 2, "cards_per_node": 8}
+        pairs = [(src, dst) for src in range(16) for dst in range(16) if src != dst]
+
+        def run(limit, selected, op=operation):
+            case = cases.make_case("m890p-mpi-functional", "sampled", 300,
+                                   ["-t", op, "-P", str(limit)])
+            unit = "-ns" if "latency" in op else "+GB/s"
+            lines = [record(op, f"PPU{src}/PPU{dst}", unit=unit) for src, dst in selected]
+            return performance.interpret_case(["Devices: 8", *lines, performance.PASS], 0, case, group)
+
+        self.assertEqual(run(0, []), ("PASSED", "", []))
+        self.assertEqual(run(0, pairs[:1])[0], "INVALID_OUTPUT")
+        status, _, metrics = run(8, pairs[:8])
+        self.assertEqual((status, len(metrics)), ("PASSED", 8))
+        for selected in (pairs[:7], pairs[:9], [(0, 0), *pairs[:7]]):
+            with self.subTest(selected=selected):
+                self.assertEqual(run(8, selected)[0], "INVALID_OUTPUT")
+        latency = run(16, pairs[:16], "multinode_device_to_device_latency_sm")
+        self.assertEqual((latency[0], len(latency[2])), ("PASSED", 16))
+
+    def test_np4_perf_accepts_extra_visible_devices_but_keeps_four_ranks(self):
+        operation = "multinode_device_to_device_memcpy_write_ce"
+        case = cases.make_case("m890p-mpi-np4", "np4", 300, ["-t", operation])
+        group = {"platform": "m890p-cx8", "nodes": 2, "cards_per_node": 2}
+        lines = list(complete_perf_lines(operation, 2, nodes=2))
+        lines[0] = "Devices: 8"
+        status, _, metrics = performance.interpret_case(lines, 0, case, group)
+        self.assertEqual((status, len(metrics)), ("PASSED", 12))
 
     def test_nonzero_exit_preserves_original_case_and_mpi_rank_diagnostics(self):
         for family, nodes, lines in (
@@ -429,6 +521,30 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(result["status"], "TIMED_OUT")
             self.assertTrue((root / "result.json").is_file())
 
+    def test_null_json_entries_are_case_local_during_execution_and_reconciliation(self):
+        operation = "multinode_device_to_device_memcpy_write_ce"
+        case = cases.make_case("m890p-mpi-np4", "malformed_json", 300,
+                               ["-t", operation, "-F", "json"])
+        group = {"platform": "m890p-cx8", "nodes": 2, "cards_per_node": 2}
+        build = {"revision": "fixture"}
+        payloads = {
+            "root": {"sailbandwidth": None},
+            "testcase": {"sailbandwidth": {"testcases": [None]}},
+            "layout": {"sailbandwidth": {"testcases": [{
+                "name": operation, "status": "Passed", "matrix_layout": [None], "bandwidth_matrix": [],
+            }]}},
+        }
+        for kind, payload in payloads.items():
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "result"
+                command = [sys.executable, "-c", f"import json; print(json.dumps({payload!r}))"]
+                result = run_cases.execute_case(case, group, os.environ.copy(), command, output, build)
+                self.assertEqual(result["status"], "INVALID_OUTPUT")
+                self.assertIn("Malformed JSON testcase output", result["detail"])
+                status, detail, _, metrics = report.verify_case(output, case, group, build)
+                self.assertEqual((status, metrics), ("INVALID_OUTPUT", []))
+                self.assertIn("Malformed JSON testcase output", detail)
+
     def test_single_node_stops_when_process_wait_cannot_confirm_cleanup(self):
         first, later = [cases.make_case("m890p-performance", name, 300, ["-t", OP])
                         for name in ("first", "later")]
@@ -468,21 +584,20 @@ class ExecutionTests(unittest.TestCase):
                     self.assertFalse((root / "fresh" / later.family / later.name / "result.json").exists())
 
     def test_real_subprocess_full_generation_execution_and_excel(self):
-        self.check_execution_and_excel("full", {"810e-eic": {"PASSED": 37}, "m890p-cx8": {"PASSED": 62}})
+        self.check_execution_and_excel("full", {"810e-eic": {"PASSED": 37}, "m890p-cx8": {"PASSED": 81}})
 
     def test_real_subprocess_smoke_generation_execution_and_excel(self):
-        self.check_execution_and_excel("smoke", {"810e-eic": {"PASSED": 4}, "m890p-cx8": {"PASSED": 7}})
+        self.check_execution_and_excel("smoke", {"810e-eic": {"PASSED": 4}, "m890p-cx8": {"PASSED": 8}})
 
     def check_execution_and_excel(self, dataset, expected_counts):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             manifest = cases.generate(cases.ROOT / "families.json", root / "selection", dataset)
             command = f'''#!{sys.executable}
-import os, sys
+import json, os, sys
 sys.path.insert(0, {str(cases.ROOT)!r})
 from performance import VPIPE_TMA_SKIP_TESTS, expected_cells
 args = sys.argv[1:]
-assert args[-2:] == ['-F', 'perf']
 name = args[args.index('-t') + 1] if '-t' in args else None
 if name is None and '-p' in args:
     assert args[:-2] in (['-p', 'multinode', '--maxConcurrentPairs', limit, '-v']
@@ -494,8 +609,27 @@ elif name is None:
         print(f'Waived {{test}}: TMA is not implemented on PPU')
 cards = int(os.environ['FIXTURE_CARDS'])
 ranks = cards * int(os.environ['FIXTURE_NODES'])
+cells = sorted(expected_cells(name, ranks))
+if '-P' in args:
+    limit = int(args[args.index('-P') + 1])
+    cells = [] if limit == 0 else cells[:limit] if limit > 0 else cells
+output_format = args[args.index('-F') + 1] if '-F' in args else 'perf'
+if output_format in ('json', 'text'):
+    assert '_bidirectional_' not in name
+    grid = [['N/A' for _ in range(ranks)] for _ in range(ranks)]
+    for matrix, row, col, unit in cells:
+        grid[row][col] = '12.5'
+    if output_format == 'json':
+        print(json.dumps({{'sailbandwidth': {{'testcases': [{{'name': name, 'status': 'Passed',
+                          'bandwidth_matrix': grid}}]}}}}))
+    else:
+        print(f'Running {{name}}.')
+        for row, values in enumerate(grid):
+            print(row, *values)
+    sys.exit(0)
+assert args[-2:] == ['-F', 'perf']
 print(f'Devices: {{cards}}')
-for matrix, row, col, unit in sorted(expected_cells(name, ranks)):
+for matrix, row, col, unit in cells:
     tag = '-ns' if unit == 'ns' else '+GB/s'
     print(f'&&&& PERF sailbandwidth/{{matrix}}/PPU{{row}}/PPU{{col}} 12.5 {{tag}}')
 print('&&&& sailbandwidth test PASSED')
@@ -508,7 +642,9 @@ print('&&&& sailbandwidth test PASSED')
             launcher.write_text(f'''#!{sys.executable}
 import os, sys
 args = sys.argv[1:]
-assert args[:6] == ['--allow-run-as-root', '-np', '16', '-npernode', '8', '--hostfile']
+cards = int(os.environ['FIXTURE_CARDS'])
+ranks = cards * int(os.environ['FIXTURE_NODES'])
+assert args[:6] == ['--allow-run-as-root', '-np', str(ranks), '-npernode', str(cards), '--hostfile']
 idx = next(i for i, arg in enumerate(args) if arg.endswith('/multi_process/sailbandwidth'))
 os.execv(args[idx], args[idx:])
 ''', encoding="utf-8")
@@ -579,7 +715,7 @@ os.execv(args[idx], args[idx:])
             root = Path(temp)
             cases.generate(cases.ROOT / "families.json", root / "selection", "smoke")
             result = report.report(root / "selection", root / "results", {}, root / "reports")
-            self.assertEqual(result["platforms"], {"810e-eic": {"MISSING": 4}, "m890p-cx8": {"MISSING": 7}})
+        self.assertEqual(result["platforms"], {"810e-eic": {"MISSING": 4}, "m890p-cx8": {"MISSING": 8}})
 
 
 if __name__ == "__main__":
