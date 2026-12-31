@@ -148,7 +148,7 @@ git commit -s
 
 This adds: `Signed-off-by: Your Name <your@email.com>`
 
-The precheck rejects every commit whose message does not end with a valid `Signed-off-by: Name <email>` trailer. The email may be a private or anonymous address and is not required to match the commit author; committing with `-s` is the recommended way to add the trailer.
+The trailing `Signed-off-by` block must include the Git author with the same name and email. The DCO checker accepts matching noreply addresses. Verify that both the author and committer email addresses also meet the organization's separate contribution policy. Use `git commit -s` and check the result. AI tools must never sign or co-author a contribution.
 
 By adding this trailer, the contributor certifies agreement with the Developer Certificate of Origin, Version 1.1:
 
@@ -189,15 +189,20 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
+## Assignments and review requests
+
+See [Contribution workflows](.github/WORKFLOWS.md) for assignments, reviewer selection, required checks and recovery. Require one eligible approval on the current head for both main and release PRs. Workflow and mixed changes use main review. A test owner can approve a PR confined to tests. Authors cannot approve their own work. The PR author must reply to feedback from collaborators and configured reviewers in unresolved inline threads. Bot replies are optional. Fix confirmed High, Critical and Blocker findings before merging. Reviewers verify fixes manually. Formal change requests still require action.
+
 ## Pull Requests
 
 - Pull requests meet the [pull request rules](.agents/skills/sailbandwidth-pull-request/SKILL.md), which define the branches, the title, the description sections, and the merge conditions. After [the pull request template](.github/pull_request_template.md) is present on the default branch, GitHub automatically adds its sections to new pull requests; contributors must replace the placeholders and must not leave the default commit text as the complete description.
-- A pull request is opened as a draft until its validation is complete and is then marked ready for review.
+- Repeat the commit footer's primary open issue and its exact `Refs` or `Closes` intent under **Related issue**. Additional references are allowed.
+- Open a draft for initial checks. Mark it ready to start AI review and the approval process before hardware tests.
 - Changes in a pull request must not introduce new compiler warnings.
 - A pull request that affects performance, including a change with the commit type `perf`, must include a before-and-after comparison of the results of all testcases on at least one Zhenwu M890 system. The comparison is attached to the associated issue as a table. When Zhenwu 810 or Zhenwu 810E systems are available, the corresponding results from those systems are attached as well.
 - A pull request remains focused on one change. When a change contains independently reviewable parts, it should be split into independently verifiable pull requests; no fixed line-count limit applies.
 - Changes to measurement paths should be approved by two reviewers.
-- Every Copilot review comment is handled before merge and is explicitly classified as `addressed`, `won't fix`, or `incorrect`. An `addressed` response identifies the corresponding change; a `won't fix` or `incorrect` response provides the rationale. The conversation is resolved only after the classification and response are recorded.
+- Review the full diff initially. For updates, compare the last reviewed head with the current head and focus on new issues and regressions. In unresolved inline threads, reply after the latest comment or edit from a collaborator or configured reviewer. Resolved threads and external comments are exempt. No severity label or bot comment requires a reply by itself.
 
 ## Local Check-in Validation
 
@@ -217,13 +222,13 @@ python3 -B .github/workflows/scripts/check_pull_request.py \
   --head-ref '<working branch>' --base-ref main --head HEAD --repo OWNER/REPO
 ```
 
-The PR checker parses CommonMark structure so that code examples do not become headings, issue references, or selected change types. With `--event`, CI always verifies the issue numbers from `Related issue` against the base repository at check time. With `--repo`, local validation does the same. Without `--repo`, the local command reports format checks only, not verification of issue state. Failed API requests fail online validation; an open pull request is not accepted as an issue.
+The PR checker parses CommonMark structure so that code examples do not become headings, issue references, or selected change types. With `--event`, CI always verifies the primary issue from `Related issue` against the base repository at check time. With `--repo`, local validation does the same. Without `--repo`, the local command reports format checks only, not verification of issue state. Failed API requests fail online validation; an open pull request is not accepted as an issue.
 
 ## Code Review Process
 
 1. **Automated checks**: Independent prechecks verify the commit message and its DCO sign-off against the [commit message guide](.agents/skills/sailbandwidth-commit-message/SKILL.md), and the [pull request rules](.agents/skills/sailbandwidth-pull-request/SKILL.md). Copilot applies the repository-wide [AI review instructions](.github/copilot-instructions.md), the nearest [agent instructions](AGENTS.md), and relevant Agent Skills.
-2. **Maintainer review**: Maintainers review correctness, measurement validity, and compatibility. Before merging, they confirm that the approval and completed Copilot review apply to the current head and that review discussions are resolved. An older approval, a historical bot review, or a successful gate alone is not sufficient.
-3. **Iteration**: Feedback is handled with the required classification, and code changes are applied by amending the commit. When a review-wait job times out or is cancelled, the existing workflow is rerun after the review is ready; the commit is not amended merely to restart it. A skipped PPU job is not evidence of a successful hardware test.
+2. **Maintainer review**: Maintainers review correctness, measurement validity, and compatibility. Before merging, they confirm that the approval and completed Copilot review apply to the current head and that no blocking change requests remain. An older approval, a historical bot review, or a successful gate alone is not sufficient.
+3. **Iteration**: Reply to outstanding collaborator feedback and amend the existing commit for code changes. If a hardware job fails for missing approval, obtain approval from an eligible reviewer and select **Re-run failed jobs**. Every PR hardware job checks approval immediately before allocation, including retries. Do not amend the commit merely to restart CI. Editing the PR title or body only checks metadata. After every target branch change, rebase or amend the single commit and push a different head SHA with an explicit lease. The new push starts check-in and requires fresh approval. Editing the PR, reopening it or rerunning the previous jobs cannot satisfy this rule. Refresh Module Review manually if feedback changes after CI finishes.
 4. **Merge**: After approval and passing checks, a maintainer merges the pull request with Squash and merge.
 
 ## After Merge

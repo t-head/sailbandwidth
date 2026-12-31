@@ -75,7 +75,8 @@ def has_content(tokens):
     return False
 
 
-def related_issues(tokens, findings):
+def related_issues(tokens, findings, primary=None):
+    references = set()
     numbers = set()
     invalid = False
     for token in tokens:
@@ -97,11 +98,17 @@ def related_issues(tokens, findings):
             match = ISSUE_LINE_RE.fullmatch(line.strip())
             if match:
                 numbers.add(int(match.group("number")))
+                references.add(match[0])
             else:
                 invalid = True
     if invalid or not numbers:
         findings.append((11, "'## Related issue' must contain plain 'Closes #<issue>' or "
                              "'Refs #<issue>' lines, not code examples or cross-repository references"))
+    if primary:
+        number = primary.split("#")[1]
+        matches = {ref for ref in references if ref.endswith("#" + number)}
+        if matches != {primary}:
+            findings.append((22, f"Related issue must match the commit footer {primary!r} without conflicting intent"))
     return sorted(numbers)
 
 
@@ -137,7 +144,7 @@ def read_issue(repository, number):
     return issue
 
 
-def check_open_issues(repository, numbers, findings, lookup=None):
+def check_open_issues(repository, numbers, findings, lookup=None, primary=None):
     if not REPOSITORY_RE.fullmatch(repository):
         findings.append((11, "issue validation requires a repository of the form OWNER/REPO"))
         return
@@ -150,11 +157,14 @@ def check_open_issues(repository, numbers, findings, lookup=None):
         findings.append((11, str(error)))
         return
     if not any(issue.get("state") == "open" and "pull_request" not in issue for issue in issues):
-        findings.append((11, "'## Related issue' must reference at least one open issue in this repository, "
-                             "not a closed issue or a pull request"))
+        if primary:
+            findings.append((22, f"primary reference '{primary}' must identify an open issue in this repository"))
+        else:
+            findings.append((11, "'## Related issue' must reference at least one open issue in this repository, "
+                                 "not a closed issue or a pull request"))
 
 
-def check_description(body, findings, commit_type):
+def check_description(body, findings, commit_type, primary=None):
     if commit_rules.CJK_RE.search(body):
         findings.append((10, "the description must be written in English"))
 
@@ -176,7 +186,7 @@ def check_description(body, findings, commit_type):
     for required in SECTIONS:
         if required in content and not has_content(content[required]):
             findings.append((11, f"the '## {required}' section is empty"))
-    numbers = related_issues(content["Related issue"], findings) if "Related issue" in content else []
+    numbers = related_issues(content["Related issue"], findings, primary) if "Related issue" in content else []
     if "Change type" in content:
         checked = checked_labels(content["Change type"])
         if len(checked) != 1:
@@ -234,12 +244,21 @@ def check_pull_request(pr, base_override=None):
     if head_ref in ("main", base_ref):
         findings.append((4, f"the compare branch {head_ref!r} must be a working branch"))
 
+    primary = None
     commits = commit_rules.git("rev-list", "--reverse", f"{base}..{head}").split()
     if len(commits) != 1:
         findings.append((6, f"the pull request must contain exactly one commit; it contains {len(commits)}"))
     else:
         commit = commits[0]
         message = commit_rules.git("log", "-1", "--format=%B", commit)
+        # Bind the PR to the one reference immediately before the trailing sign-offs.
+        lines = [line.rstrip() for line in message.rstrip().splitlines()]
+        while lines and commit_rules.is_signoff_line(lines[-1]):
+            lines.pop()
+        if lines and commit_rules.ISSUE_RE.fullmatch(lines[-1]):
+            primary = lines[-1]
+        else:
+            findings.append((22, "cannot identify the primary issue in the commit footer"))
         subject = message.splitlines()[0].strip() if message.strip() else ""
         if title != subject:
             findings.append((9, f"the title {title!r} is not identical to the commit title {subject!r}"))
@@ -248,9 +267,11 @@ def check_pull_request(pr, base_override=None):
 
     title_match = commit_rules.TITLE_RE.match(title)
     commit_type = title_match.group("type") if title_match else None
-    numbers = check_description(body, findings, commit_type)
+    numbers = check_description(body, findings, commit_type, primary)
     if pr.get("repository"):
-        check_open_issues(pr["repository"], numbers, findings)
+        # An additional open reference cannot substitute for a closed primary issue.
+        required = [int(primary.split("#")[1])] if primary else numbers
+        check_open_issues(pr["repository"], required, findings, primary=primary)
     return sorted(set(findings))
 
 
@@ -265,6 +286,40 @@ def report(findings, label):
             if in_actions:
                 print(f"::error title=Pull request rule {rule}::{description}")
     return 1 if findings else 0
+
+
+def live_metadata(event):
+    """Use the event only to bind the repository, PR, head and target on a rerun."""
+    repo = event["repository"]["full_name"]
+    saved = event["pull_request"]
+    number = int(saved["number"])
+    if number < 1 or not REPOSITORY_RE.fullmatch(repo):
+        raise ValueError("Invalid PR event")
+    current = json.loads(subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{number}"], timeout=30))
+    if (current["number"] != number or current["state"] != "open"
+            or current["base"]["repo"]["full_name"] != repo
+            or current["head"]["sha"] != saved["head"]["sha"]
+            or current["base"]["ref"] != saved["base"]["ref"]):
+        raise ValueError("Obsolete PR event. Check the current head and target branch.")
+    return {"title": current["title"], "body": current["body"], "head_ref": current["head"]["ref"],
+            "head_sha": current["head"]["sha"], "base_ref": current["base"]["ref"],
+            "base_sha": current["base"]["sha"], "repository": repo}
+
+
+def check_event(event, base):
+    """A base-tip push alone does not change the PR's metadata."""
+    try:
+        pr = live_metadata(event)
+        findings = check_pull_request(pr, base)
+        if not findings:
+            latest = live_metadata(event)
+            if any(latest[key] != value for key, value in pr.items() if key != "base_sha"):
+                findings.append((11, "PR metadata changed during validation. Rerun the current check."))
+        return findings
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as error:
+        reason = " ".join(str(error).splitlines())[:240]
+        return [(11, f"Cannot verify live PR metadata ({type(error).__name__}): {reason}")]
 
 
 def main():
@@ -284,21 +339,16 @@ def main():
     if args.event:
         with open(args.event, encoding="utf-8") as handle:
             event = json.load(handle)
-        data = event["pull_request"]
-        pr = {"title": data.get("title"), "body": data.get("body"), "head_ref": data["head"]["ref"],
-              "head_sha": data["head"]["sha"], "base_ref": data["base"]["ref"], "base_sha": data["base"]["sha"],
-              "repository": event["repository"]["full_name"]}
-        label = f"Pull request #{data.get('number')}"
-    else:
-        if not (args.title and args.body_file and args.head_ref):
-            parser.error("--title, --body-file, and --head-ref are required without --event")
-        with open(args.body_file, encoding="utf-8") as handle:
-            body = handle.read()
-        pr = {"title": args.title, "body": body, "head_ref": args.head_ref, "head_sha": args.head,
-              "base_ref": args.base_ref, "base_sha": None, "repository": args.repo}
-        label = f"Pull request from {args.head_ref} to {args.base_ref}"
+        return report(check_event(event, args.base), "Pull request (including online issue validation)")
 
-    label += " (including online issue validation)" if pr.get("repository") else " (local format checks only)"
+    if not (args.title and args.body_file and args.head_ref):
+        parser.error("--title, --body-file, and --head-ref are required without --event")
+    with open(args.body_file, encoding="utf-8") as handle:
+        body = handle.read()
+    pr = {"title": args.title, "body": body, "head_ref": args.head_ref, "head_sha": args.head,
+          "base_ref": args.base_ref, "base_sha": None, "repository": args.repo}
+    label = f"Pull request from {args.head_ref} to {args.base_ref}"
+    label += " (including online issue validation)" if args.repo else " (local format checks only)"
     return report(check_pull_request(pr, args.base), label)
 
 

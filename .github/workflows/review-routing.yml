@@ -1,0 +1,161 @@
+name: Assign authors and refresh module review
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/scripts/review_routing.py]
+  issues:
+    types: [opened, reopened, unassigned]
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, unassigned, edited, closed, review_requested, review_request_removed]
+  workflow_run:
+    workflows: [sailbandwidth checkin]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Open PR number
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  route:
+    concurrency:
+      group: module-writer-${{ github.event.pull_request.head.sha || github.event.issue.number }}
+      queue: max
+    if: >-
+      github.repository == 't-head/sailbandwidth' &&
+      (github.event_name == 'issues' || github.event_name == 'pull_request_target') &&
+      github.event.action != 'closed' &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    env:
+      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+    steps:
+      - &policy-checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+      - name: Fill an empty assignment
+        if: github.event.action != 'review_requested' && github.event.action != 'review_request_removed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/review_routing.py assign
+      - name: Refresh Module Review and preserve manual invitations
+        if: >-
+          !cancelled() && steps.checkout.outcome == 'success' &&
+          github.event_name != 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          MODE: >-
+            ${{ github.event.action == 'edited' && github.event.changes.base != null && 'retarget' ||
+                (github.event.action == 'review_requested' || github.event.action == 'review_request_removed') && 'status' ||
+                'refresh' }}
+        run: python3 .github/workflows/scripts/review_routing.py "$MODE"
+
+  released-head:
+    if: >-
+      github.repository == 't-head/sailbandwidth' && github.event_name == 'pull_request_target' &&
+      (github.event.action == 'closed' || github.event.action == 'synchronize')
+    concurrency:
+      group: module-writer-${{ github.event.action == 'closed' && github.event.pull_request.head.sha || github.event.before }}
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      - *policy-checkout
+      - name: Refresh the remaining PR after a close or head change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASED_SHA: ${{ github.event.action == 'closed' && github.event.pull_request.head.sha || github.event.before }}
+        run: python3 .github/workflows/scripts/review_routing.py remaining
+
+  open-prs:
+    if: >-
+      github.repository == 't-head/sailbandwidth' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      heads: ${{ steps.list.outputs.heads }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+        run: |
+          set -eo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            heads=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" | jq -c '[{number, sha: .head.sha}]')
+          else
+            heads=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?per_page=100" | jq -cs '[.[][] | {number, sha: .head.sha}]')
+          fi
+          echo "heads=$heads" >> "$GITHUB_OUTPUT"
+
+  # Refresh one PR manually or all open heads after a policy change.
+  refresh-policy:
+    needs: open-prs
+    if: needs.open-prs.outputs.heads != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.open-prs.outputs.heads) }}
+    concurrency:
+      group: module-writer-${{ matrix.pr.sha }}
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - *policy-checkout
+      - name: Recheck approvals without changing review requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ matrix.pr.number }}
+          EVENT_HEAD: ${{ matrix.pr.sha }}
+        run: python3 .github/workflows/scripts/review_routing.py status
+
+  refresh-status:
+    concurrency:
+      group: module-writer-${{ github.event.workflow_run.head_sha }}
+      queue: max
+    # Refresh after the human gate and hardware run, including failed attempts.
+    if: >-
+      github.repository == 't-head/sailbandwidth' && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pr-test-ppu.yml'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - *policy-checkout
+      - name: Refresh current human reviews after PR checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/review_routing.py notify

@@ -4,31 +4,28 @@ Review every pull request in this repository according to the following rules.
 
 ## Review scope
 
-- For the first review, review the pull request diff and the code paths that it affects. For a subsequent push, review only the incremental diff from the last reviewed head SHA to the current head SHA, including metadata changes relevant to that diff.
-- Before a subsequent review, identify both head SHAs and read the existing review threads and their classifications. After amend, force-push, or rebase, compare the two final trees rather than treating the entire base-to-head patch as new work.
-- Do not repeat a finding already classified as `addressed`, `won't fix`, or `incorrect` unless the incremental change invalidates its recorded resolution. Report a new finding on unchanged code only when the incremental change makes it reachable, worsens it, or depends on it.
-- If the previous reviewed revision or review history is unavailable, state that incremental review could not be verified and request that context; do not silently claim an incremental review or restart a full review.
-- Read each incrementally changed file in full for context and trace the referenced definitions before a finding is reported; reading context does not expand the finding scope.
-- Unrelated existing code is not reported unless the change makes it reachable, worsens it, or depends on it.
-- The `main` branch and maintained release branches are protected branches. The review covers the code and metadata proposed in the pull request.
+- Review the full diff on the first pass. Default to incremental review on subsequent pushes. Compare the last reviewed head SHA with the current head SHA, including after an amend, force-push or rebase.
+- Check fixes and regressions in the changed paths. Read surrounding code for context. Report only problems the increment introduces, exposes or makes worse. Do not repeat unchanged findings, even when their threads remain open.
+- If the earlier revision is unavailable, state the limitation and report only findings attributable to the update. Leave no new inline comments if there are no new actionable findings.
+- Use severity labels to communicate risk. Reviewers decide whether a finding warrants a formal change request. Authors must reply to collaborator feedback in unresolved inline threads. Replies to AI feedback are optional. Fix confirmed High, Critical and Blocker findings before merging. Maintainers verify the fixes and can use Request changes to block a merge. Severity labels alone do not change the automated status.
 
 ## Review procedure
 
 - Identify the review baseline and current head SHA, and read the actual diff for the scope above. Recheck existing unresolved findings affected by that diff.
-- Read the changed files in full and inspect the affected declarations, callers, tests, build files, and documentation.
+- On re-review, use the previous reviewed commit as the baseline even after a force-push. Inspect callers and other files only for context. Tie each new finding to a specific changed hunk in this update. State the baseline and head SHAs in the summary when available.
 - Evaluate kernel launch, synchronization, and memory-ordering behavior against the HGGC and PPU implementation rather than assumed CUDA behavior.
 - Verify that the commit message and the pull request description accurately describe the diff, including the stated tests and compatibility impact.
-- Classify findings as Blocker, Major, or Normal, in that order.
+- Classify findings as Blocker, High, Major, or Normal, in that order.
 - Each finding includes the severity and a concise title, the exact `file:line` evidence, the concrete failure mode and the affected configuration, the reason the change causes the failure, a bounded correction, and the required validation.
-- A runtime failure is reported only when a reachable code path exists. An uncertain issue is classified as Normal, and the author is asked for evidence.
+- A runtime failure is reported only when a reachable code path exists. Report uncertainty as an optional Normal question.
 - When no findings exist, the review states so explicitly and lists validation gaps separately.
 
 ## Severity model
 
-- Blocker (merge is not permitted) applies only when the change can cause wrong benchmark results, silent data corruption, memory safety violations, hangs, security or license violations, build failure in a supported configuration, or public disclosure of internal information, or when the commit message misdescribes the change.
-- Major (correction is required) applies when the change causes a material regression, a compatibility break, a resource leak, a misleading diagnostic, incomplete integration, or insufficient validation of a high-risk path, or when the pull request description misdescribes the change. A Major finding remains unresolved at merge only with a documented maintainer decision.
-- Normal (the author provides an explanation) applies to maintainability, clarity, weak evidence, minor inconsistency, or behavior that may be intentional but requires an explicit rationale. Style preferences are not classified as Major.
-- When findings are posted as pull request comments, Blocker and Major findings are prefixed with `Required:`, Normal findings with `Question:`, and optional improvements with `Suggestion:`.
+- Blocker applies only when the change can cause wrong benchmark results, silent data corruption, memory safety violations, hangs, security or license violations, build failure in a supported configuration, or public disclosure of internal information, or when the commit message misdescribes the change.
+- High applies to a serious, reproducible functional regression or incorrect review verdict.
+- Major covers significant non-blocking concerns. Use `Suggestion: [Major]`.
+- Normal covers questions and minor improvements. Use `Question: [Normal]` or `Suggestion:`. Do not require explanations for optional feedback.
 
 ## Accepted project conventions (not reported as findings)
 
@@ -39,10 +36,10 @@ Review every pull request in this repository according to the following rules.
 - The D2D Read and Write arrows follow the AccessType display convention inherited from nvbandwidth, which is retained for output compatibility. Only regressions, internally inconsistent new labels, or undocumented contract changes are reported.
 - Definitions for unsupported multicast and bisect paths are not findings while they remain unregistered or filtered and are not exposed as supported.
 - Hidden diagnostic options are not required to be listed among the common README options.
-- GitHub Actions branch filters use workflow glob syntax. In the release-branch filter `release/v[0-9]+.[0-9]+.[0-9]+`, `+` means one or more occurrences of the preceding digit range; this pattern intentionally matches names such as `release/v2.2.1`.
+- The PR check-in and post-merge push use the same `release/**` branch filter. Every base change requires a different head SHA, a new push and fresh approval. A rerun cannot substitute for a new push.
 - `AGENTS.md` and `.agents/skills/<skill-name>/SKILL.md` use GitHub's standard agent instruction and Agent Skills paths. `copilot-instructions.md` supplies review-wide guidance; the skills supply task-specific guidance.
 - The prechecks run the checkers from the pull request working tree. Whether a pull request may modify a workflow or a checker is a maintainer review decision, not a process-enforced gate; do not report the absence of tamper-proofing as a finding. Review a workflow or checker change for correctness like any other diff.
-- The DCO sign-off requires a trailing `Signed-off-by: Name <email>` trailer whose name contains no angle brackets and whose email has exactly one `@`. The email is intentionally permissive so that anonymous and no-reply addresses are accepted; it is not matched against the commit author and not validated against strict RFC dot-atom rules. Report only a structurally malformed trailer, not a permissive but valid address.
+- Require a trailing `Signed-off-by: Name <email>` matching the raw Git author name and email. A matching noreply address satisfies this identity check. Organization email checks are separate. Reject AI tool sign-offs and co-author attribution. Verify the primary open issue and `Refs` or `Closes` intent against the PR.
 
 ## Lessons from prior reviews
 
@@ -182,7 +179,7 @@ These cases define the intended checker behavior, not exemptions for regressions
 
 ## Output format
 
-- Findings are sorted by severity and impact in the sections Blocker, Major, and Normal, followed by the sections Validation gaps and Verdict. Empty severity sections are omitted.
+- Findings are sorted by severity and impact in the sections Blocker, High, Major, and Normal, followed by the sections Validation gaps and Verdict. Empty severity sections are omitted.
 - Each finding is written as `- [<severity>] <title> — path:line`, followed by the entries Impact, Evidence, Fix, and Validate.
 - The Validation gaps section lists missing evidence and unavailable environments.
-- The verdict is No-Go, Go after fixes, or Go. A Blocker always results in No-Go. A Major finding normally results in Go after fixes. A Normal finding requires an author response but does not block the merge by itself.
+- Recommend No-Go for confirmed Blocker or High findings. Check the fix on the latest revision.
