@@ -1176,3 +1176,35 @@ void DeviceToDeviceLatencyTMA::run(unsigned long long size, unsigned long long l
     }
     output->addTestcaseResults(latencyValues, "Device to Device Latency TMA PPU(row) <-> PPU(column) (ns)");
 }
+
+void DeviceToDeviceLatencyCE::run(unsigned long long size, unsigned long long loopCount) {
+    PeerValueMatrix<double> latencyValues(deviceCount, deviceCount, key, gSettings.perfFormatter, LATENCY);
+    MemLatencyCEOperation latencyOp(loopCount);
+
+    VERBOSE << "\tConfig: payload=" << size << " B, repeat=" << loopCount
+            << ", samples=" << gSettings.averageLoopCount << "\n";
+
+    for (int srcDeviceId = 0; srcDeviceId < deviceCount; srcDeviceId++) {
+        if (!isPpuPairEndpoint(srcDeviceId)) continue;
+        for (int peerDeviceId = 0; peerDeviceId < deviceCount; peerDeviceId++) {
+            if (!isPpuPairEndpoint(peerDeviceId)) continue;
+            if ((!gSettings.testLocalCopy || hasPpuPair()) && peerDeviceId == srcDeviceId) {
+                continue;
+            }
+
+            DeviceBuffer srcBuffer(size, srcDeviceId);
+            DeviceBuffer peerBuffer(size, peerDeviceId);
+            if (peerDeviceId != srcDeviceId && !srcBuffer.enablePeerAccess(peerBuffer)) {
+                continue;
+            }
+
+            CeLatencyResult result = latencyOp.doLatencyCE(srcBuffer, peerBuffer);
+            if (!result.ok()) {
+                throw result.error;
+            }
+            latencyValues.value(srcDeviceId, peerDeviceId) = result.latencyNs;
+        }
+    }
+
+    output->addTestcaseResults(latencyValues, "Device to Device Latency CE PPU(row) -> PPU(column) (ns)");
+}

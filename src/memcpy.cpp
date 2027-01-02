@@ -1219,6 +1219,190 @@ double MemPtrChaseOperation::doPtrChase(const int srcId, const MemcpyBuffer &pee
                                  loopCount, smCount, kernel, streamSync);
 }
 
+namespace {
+// Keep the helper rank-local while routing stream syncs through multinode MPI progress polling when needed.
+class LatencyNodeHelper final : public NodeHelperSingle {
+    StreamSyncFunc streamSync_;
+ public:
+    explicit LatencyNodeHelper(StreamSyncFunc streamSync) : streamSync_(streamSync) {}
+    HGresult streamSynchronizeWrapper(HGstream stream) const override {
+        return streamSync_ ? streamSync_(stream) : hgStreamSynchronize(stream);
+    }
+};
+}  // namespace
+
+MemLatencyCEOperation::MemLatencyCEOperation(unsigned long long loopCount, StreamSyncFunc streamSync)
+    : loopCount(loopCount), nodeHelper(std::make_shared<LatencyNodeHelper>(streamSync)) {}
+
+CeLatencyResult MemLatencyCEOperation::doLatencyCE(const MemcpyBuffer &srcBuffer, const MemcpyBuffer &dstBuffer) {
+    ASSERT(loopCount > 0);
+    ASSERT(srcBuffer.getBufferSize() == dstBuffer.getBufferSize());
+    const size_t copySize = srcBuffer.getBufferSize();
+    ASSERT(copySize > 0 && copySize % sizeof(unsigned int) == 0);
+
+    const bool isMultinode = (srcBuffer.getMPIRank() != -1 || dstBuffer.getMPIRank() != -1);
+    HGcontext srcCtx = srcBuffer.getPrimaryCtx();
+    HGcontext dstCtx = dstBuffer.getPrimaryCtx();
+    ASSERT(srcCtx != nullptr && dstCtx != nullptr);
+    HGdeviceptr srcPtr = srcBuffer.getBuffer();
+    HGdeviceptr dstPtr = dstBuffer.getBuffer();
+
+    struct ResourceGuard {
+        HGcontext ctx;
+        HGstream stream = nullptr;
+        HGevent startEvent = nullptr;
+        HGevent stopEvent = nullptr;
+        HGdeviceptr dstInitBuf = 0;
+        HGdeviceptr dstReadbackBuf = 0;
+        ~ResourceGuard() {
+            if (ctx != nullptr) {
+                HG_ASSERT(hgCtxSetCurrent(ctx));
+            }
+            if (dstReadbackBuf != 0) {
+                HG_ASSERT(hgMemFree(dstReadbackBuf));
+            }
+            if (dstInitBuf != 0) {
+                HG_ASSERT(hgMemFree(dstInitBuf));
+            }
+            if (stopEvent != nullptr) {
+                HG_ASSERT(hgEventDestroy(stopEvent));
+            }
+            if (startEvent != nullptr) {
+                HG_ASSERT(hgEventDestroy(startEvent));
+            }
+            if (stream != nullptr) {
+                HG_ASSERT(hgStreamDestroy(stream));
+            }
+        }
+    } resources{srcCtx};
+
+    HG_ASSERT(hgCtxSetCurrent(srcCtx));
+    HG_ASSERT(hgStreamCreate(&resources.stream, HG_STREAM_NON_BLOCKING));
+    HG_ASSERT(hgEventCreate(&resources.startEvent, HG_EVENT_DEFAULT));
+    HG_ASSERT(hgEventCreate(&resources.stopEvent, HG_EVENT_DEFAULT));
+
+    const size_t numWords = copySize / sizeof(unsigned int);
+    std::vector<unsigned int> srcPattern;
+    std::vector<unsigned int> dstInitPattern;
+    std::vector<unsigned int> actualPattern;
+    if (!gSettings.skipVerification) {
+        srcPattern.resize(numWords);
+        unsigned int oldValue = VERIFY_SRC_SEED;
+        for (size_t i = 0; i < numWords; ++i) {
+            unsigned int value = oldValue;
+            value = value ^ (value << 13);
+            value = value ^ (value >> 17);
+            value = value ^ (value << 5);
+            oldValue = value;
+            srcPattern[i] = oldValue;
+        }
+        dstInitPattern.assign(numWords, VERIFY_DST_SEED);
+        actualPattern.resize(numWords);
+        if (isMultinode) {
+            HG_ASSERT(hgMemAlloc(&resources.dstInitBuf, copySize));
+            HG_ASSERT(hgMemAlloc(&resources.dstReadbackBuf, copySize));
+            HG_ASSERT(hgMemcpyHtoD(resources.dstInitBuf, dstInitPattern.data(), copySize));
+        }
+    }
+
+    auto enqueueCopy = [&]() {
+        if (isMultinode) {
+            HG_ASSERT(hgMemcpyAsync(dstPtr, srcPtr, copySize, resources.stream));
+        } else {
+            HG_ASSERT(hgMemcpyPeerAsync(dstPtr, dstCtx, srcPtr, srcCtx, copySize, resources.stream));
+        }
+    };
+    auto resetDstSentinel = [&]() {
+        if (isMultinode) {
+            HG_ASSERT(hgCtxSetCurrent(srcCtx));
+            HG_ASSERT(hgMemcpyAsync(dstPtr, resources.dstInitBuf, copySize, resources.stream));
+            HG_ASSERT(nodeHelper->streamSynchronizeWrapper(resources.stream));
+        } else {
+            HG_ASSERT(hgCtxSetCurrent(dstCtx));
+            HG_ASSERT(hgMemcpyHtoD(dstPtr, dstInitPattern.data(), copySize));
+            HG_ASSERT(hgCtxSetCurrent(srcCtx));
+        }
+    };
+
+    PerformanceStatistic latencyStat;
+    for (unsigned int sampleIndex = 0; sampleIndex < gSettings.averageLoopCount; ++sampleIndex) {
+        nodeHelper->streamBlockerReset();
+        if (!gSettings.skipVerification) {
+            resetDstSentinel();
+            HG_ASSERT(hgCtxSetCurrent(srcCtx));
+            HG_ASSERT(hgMemcpyHtoD(srcPtr, srcPattern.data(), copySize));
+        } else {
+            HG_ASSERT(hgCtxSetCurrent(srcCtx));
+        }
+
+        // Warm up peer access and CE path outside the timed interval.
+        for (unsigned int w = 0; w < WARMUP_COUNT; ++w) {
+            enqueueCopy();
+        }
+        HG_ASSERT(nodeHelper->streamSynchronizeWrapper(resources.stream));
+
+        if (!gSettings.skipVerification) {
+            // Reset destination sentinel after warmup so missed timed copies cannot pass verification.
+            resetDstSentinel();
+        }
+
+        // Block the stream so queued copies execute back-to-back without host launch gaps.
+        nodeHelper->streamBlockerBlock(resources.stream, nullptr, nullptr);
+        HG_ASSERT(hgEventRecord(resources.startEvent, resources.stream));
+        for (unsigned long long l = 0; l < loopCount; ++l) {
+            enqueueCopy();
+        }
+        HG_ASSERT(hgEventRecord(resources.stopEvent, resources.stream));
+        nodeHelper->streamBlockerRelease();
+        HG_ASSERT(nodeHelper->streamSynchronizeWrapper(resources.stream));
+
+        if (!gSettings.skipVerification) {
+            if (isMultinode) {
+                HG_ASSERT(hgCtxSetCurrent(srcCtx));
+                HG_ASSERT(hgMemcpyAsync(resources.dstReadbackBuf, dstPtr, copySize, resources.stream));
+                HG_ASSERT(nodeHelper->streamSynchronizeWrapper(resources.stream));
+                HG_ASSERT(hgMemcpyDtoH(actualPattern.data(), resources.dstReadbackBuf, copySize));
+            } else {
+                HG_ASSERT(hgCtxSetCurrent(dstCtx));
+                HG_ASSERT(hgMemcpyDtoH(actualPattern.data(), dstPtr, copySize));
+                HG_ASSERT(hgCtxSetCurrent(srcCtx));
+            }
+            if (actualPattern != srcPattern) {
+                size_t firstBad = 0;
+                while (firstBad < numWords && actualPattern[firstBad] == srcPattern[firstBad]) {
+                    ++firstBad;
+                }
+                std::ostringstream report;
+                report << "Data verification FAILED: " << srcBuffer.getBufferString() << " -> "
+                       << dstBuffer.getBufferString() << " (sample " << (sampleIndex + 1) << "/"
+                       << gSettings.averageLoopCount << ", word " << firstBad
+                       << ", expected=0x" << std::hex << std::setw(8) << std::setfill('0') << srcPattern[firstBad]
+                       << ", actual=0x" << std::setw(8) << actualPattern[firstBad] << std::dec << ")\n";
+                return {0.0, report.str()};
+            }
+        }
+
+        float elapsedMs = 0.0f;
+        HG_ASSERT(hgEventElapsedTime(&elapsedMs, resources.startEvent, resources.stopEvent));
+        if (!std::isfinite(elapsedMs) || elapsedMs <= 0.0f) {
+            std::ostringstream report;
+            report << "Timing FAILED: " << srcBuffer.getBufferString() << " -> "
+                   << dstBuffer.getBufferString() << " (sample " << (sampleIndex + 1) << "/"
+                   << gSettings.averageLoopCount << ", elapsed_ms=" << elapsedMs << ")\n";
+            return {0.0, report.str()};
+        }
+        const double latencyNs = (static_cast<double>(elapsedMs) * 1.0e6) / static_cast<double>(loopCount);
+        latencyStat(latencyNs);
+        if (!isMultinode) {
+            VERBOSE << "\tSample " << sampleIndex << ": " << srcBuffer.getBufferString() << " -> "
+                    << dstBuffer.getBufferString() << ": " << std::fixed << std::setprecision(2)
+                    << latencyNs << " ns\n";
+        }
+    }
+
+    return {latencyStat.returnAppropriateMetric(), {}};
+}
+
 size_t MemcpyInitiatorSMReadOnly::getAdjustedCopySize(size_t srcSize, size_t dstSize, HGstream stream, bool) {
     return MemcpyInitiatorSM::getAdjustedCopySize(srcSize, srcSize, stream, false);
 }

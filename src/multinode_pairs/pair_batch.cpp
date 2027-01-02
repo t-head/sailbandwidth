@@ -16,6 +16,8 @@
  */
 
 #ifdef MULTINODE
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -395,6 +397,120 @@ void MultinodeDeviceToDeviceLatencySM::runConcurrentPairs(unsigned long long siz
             std::ostringstream results;
             for (const auto &[srcRank, peerRank] : phase) {
                 results << "  Pair " << peerRank << " -> " << srcRank << ": "
+                        << std::fixed << std::setprecision(2) << allLatencies[srcRank]
+                        << " ns (phase " << (phaseIndex + 1) << ", executor " << srcRank << ")\n";
+            }
+            output->recordPhaseDiagnostics(results.str());
+        }
+    }
+}
+
+namespace {
+std::string gatherLatencyRankMessages(const std::string &local) {
+    std::string result;
+    std::array<char, 65536> chunk;
+    for (int rank = 0; rank < worldSize; ++rank) {
+        unsigned long long length = worldRank == rank ? local.size() : 0;
+        ASSERT(MPI_Bcast(&length, 1, MPI_UNSIGNED_LONG_LONG, rank, MPI_COMM_WORLD) == MPI_SUCCESS);
+        for (unsigned long long offset = 0; offset < length; offset += chunk.size()) {
+            const int count = static_cast<int>(std::min<unsigned long long>(chunk.size(), length - offset));
+            if (worldRank == rank) std::copy_n(local.data() + offset, count, chunk.data());
+            ASSERT(MPI_Bcast(chunk.data(), count, MPI_CHAR, rank, MPI_COMM_WORLD) == MPI_SUCCESS);
+            if (worldRank == 0) result.append(chunk.data(), count);
+        }
+    }
+    return result;
+}
+}  // namespace
+
+void MultinodeDeviceToDeviceLatencyCE::runConcurrentPairs(unsigned long long size, unsigned long long loopCount,
+                                                          PeerValueMatrix<double> &latencyValues) {
+    const auto phases = planAndValidatePairPhases(generateTestPairs(worldSize, gSettings.targetNumPairs), false);
+    if (phases.empty()) return;
+
+    // Pre-allocate before constructing collective phase buffers so a rank-local
+    // allocation failure cannot trigger a destructor barrier out of order.
+    std::vector<Export> allExports(static_cast<size_t>(worldSize));
+    std::vector<double> allLatencies(static_cast<size_t>(worldSize), 0.0);
+    HGGC_ASSERT(hggcSetDevice(localDevice));
+    MemLatencyCEOperation latencyOp(loopCount, multinodeStreamSync);
+
+    for (size_t phaseIndex = 0; phaseIndex < phases.size(); ++phaseIndex) {
+        const auto &phase = phases[phaseIndex];
+        int myOwnedPairIdx = -1;
+        int myExecutedPairIdx = -1;
+        std::set<int> usedRanks;
+        for (size_t i = 0; i < phase.size(); ++i) {
+            const int srcRank = phase[i].first;
+            const int peerRank = phase[i].second;
+            ASSERT(srcRank != peerRank);
+            ASSERT(usedRanks.insert(srcRank).second);
+            ASSERT(usedRanks.insert(peerRank).second);
+            if (peerRank == worldRank) myOwnedPairIdx = static_cast<int>(i);
+            if (srcRank == worldRank) myExecutedPairIdx = static_cast<int>(i);
+        }
+        ASSERT(myOwnedPairIdx < 0 || myExecutedPairIdx < 0);
+
+        const int myOwnerRank = myOwnedPairIdx >= 0 ? phase[myOwnedPairIdx].second
+                                                    : (myExecutedPairIdx >= 0 ? phase[myExecutedPairIdx].second : -1);
+        const int myExecutorRank = myOwnedPairIdx >= 0 ? phase[myOwnedPairIdx].first
+                                                       : (myExecutedPairIdx >= 0 ? phase[myExecutedPairIdx].first : -1);
+
+        std::string phaseError;
+        {
+            LatencyPhaseBuffer dstPhaseBuffer(size, myOwnerRank, myExecutorRank, allExports);
+
+            if (gSettings.verbose && worldRank == 0) {
+                std::ostringstream description;
+                description << "Phase " << (phaseIndex + 1) << "/" << phases.size() << " " << key
+                            << ": " << phase.size() << " pairs (payload=" << size << " B, repeat=" << loopCount
+                            << ", samples=" << gSettings.averageLoopCount << ")\n";
+                for (size_t i = 0; i < phase.size(); ++i) {
+                    const int srcRank = phase[i].first;
+                    const int peerRank = phase[i].second;
+                    description << "  Pair " << i << ": " << srcRank << " -> " << peerRank
+                                << ", executor=" << srcRank << ", src=" << ppuHostByRank[srcRank] << "/"
+                                << ppuBDFByRank[srcRank] << ", dst=" << ppuHostByRank[peerRank] << "/"
+                                << ppuBDFByRank[peerRank] << '\n';
+                }
+                output->recordPhaseDiagnostics(description.str());
+            }
+
+            // Align all ranks immediately before concurrent CE latency launches.
+            ASSERT(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS);
+
+            double localLatencyNs = 0.0;
+            std::string localError;
+            if (myExecutedPairIdx >= 0) {
+                MultinodeDeviceBufferLocal srcBuffer(size, worldRank);
+                CeLatencyResult result = latencyOp.doLatencyCE(srcBuffer, dstPhaseBuffer.buffer());
+                localLatencyNs = result.latencyNs;
+                localError = std::move(result.error);
+            }
+            int failed = localError.empty() ? 0 : 1;
+            ASSERT(MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) == MPI_SUCCESS);
+            if (failed) {
+                phaseError = gatherLatencyRankMessages(localError);
+                if (phaseError.empty()) {
+                    phaseError = "Multinode CE latency verification failed";
+                }
+            } else {
+                ASSERT(MPI_Allgather(&localLatencyNs, 1, MPI_DOUBLE,
+                                     allLatencies.data(), 1, MPI_DOUBLE, MPI_COMM_WORLD) == MPI_SUCCESS);
+                for (const auto &[srcRank, peerRank] : phase) {
+                    latencyValues.value(srcRank, peerRank) = allLatencies[srcRank];
+                }
+            }
+        }
+        // Throw only after LatencyPhaseBuffer completes its collective teardown barrier cleanly.
+        if (!phaseError.empty()) {
+            throw CoordinatedPairError(phaseError);
+        }
+
+        if (gSettings.verbose && worldRank == 0) {
+            std::ostringstream results;
+            for (const auto &[srcRank, peerRank] : phase) {
+                results << "  Pair " << srcRank << " -> " << peerRank << ": "
                         << std::fixed << std::setprecision(2) << allLatencies[srcRank]
                         << " ns (phase " << (phaseIndex + 1) << ", executor " << srcRank << ")\n";
             }
