@@ -86,6 +86,7 @@ std::vector<Testcase*> createNodeTestcases() {
         new AllToOneTransfer(CopyInitiator::CE, AccessType::Read),
         new OneToAllTransfer(CopyInitiator::CE, AccessType::Write),
         new OneToAllTransfer(CopyInitiator::CE, AccessType::Read),
+        new DeviceToDeviceLatencyCE(),
         new HostDeviceTransfer(CopyInitiator::SM, Direction::HostToDevice),
         new HostDeviceTransfer(CopyInitiator::SM, Direction::DeviceToHost),
         new HostDeviceBidirTransfer(CopyInitiator::SM, Direction::HostToDevice),
@@ -134,6 +135,7 @@ std::vector<Testcase*> createNodeTestcases() {
             new MultinodeAllToOneWriteSM(),
             new MultinodeAllFromOneReadSM(),
             new MultinodeDeviceToDeviceLatencySM(),
+            new MultinodeDeviceToDeviceLatencyCE(),
             // new MultinodeBroadcastOneToAllSM(),
             // new MultinodeBroadcastAllToAllSM(),
             // new MultinodeBisectWriteCE(),
@@ -172,8 +174,10 @@ Testcase* findTestcase(std::vector<Testcase*> &testcases, std::string id) {
 
 // Testcases whose device-to-device sweep is restricted (single-node) or PPU-bound (multinode) by --pair.
 static bool testcaseKeyUsesPpuPairSelection(const std::string &k) {
-    if (k == "device_to_device_latency_sm" || k == "device_to_device_latency_tma" ||
-        k == "multinode_device_to_device_latency_sm") return true;
+    if (k == "device_to_device_latency_sm" || k == "device_to_device_latency_ce" ||
+        k == "device_to_device_latency_tma" ||
+        k == "multinode_device_to_device_latency_sm" ||
+        k == "multinode_device_to_device_latency_ce") return true;
     static const char *const prefixes[] = {
         "device_to_device_memcpy_",
         "device_to_device_bidirectional_memcpy_",
@@ -311,6 +315,11 @@ TestcaseOutcome runTestcase(std::vector<Testcase*> &testcases, const std::string
             test->testKey() == "multinode_device_to_device_latency_sm") {
             // use fixed-size buffer for latency tests
             test->run(2 * _MiB, gSettings.loopCount);
+        } else if (test->testKey() == "device_to_device_latency_ce" ||
+                   test->testKey() == "multinode_device_to_device_latency_ce") {
+            const unsigned long long ceLatencyLoopCount =
+                gSettings.loopCountSpecified ? gSettings.loopCount : kDefaultCeLatencyLoopCount;
+            test->run(kCeLatencyBufferSizeBytes, ceLatencyLoopCount);
         } else {
             test->run(gSettings.bufferSizeMiB * _MiB, gSettings.loopCount);
         }
@@ -668,6 +677,7 @@ int main(int argc, char **argv) {
     gSettings.bufferSizeMiB = static_cast<unsigned long long>(bufferSizeArg);
     gSettings.averageLoopCount = static_cast<unsigned int>(averageLoopCountArg);
     gSettings.loopCount = static_cast<unsigned long long>(loopCountArg);
+    gSettings.loopCountSpecified = program.is_used("--loopCount");
     gSettings.targetNumPairsSpecified = program.is_used("--targetNumPairs");
 
     if (gSettings.targetNumPairs < -1) {

@@ -19,6 +19,7 @@
 #ifndef TEST_SETTINGS_H_
 #define TEST_SETTINGS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -26,6 +27,8 @@
 constexpr std::uint64_t kDefaultLoopCount = 16;
 constexpr std::uint64_t kDefaultBufferSizeMiB = 512;  // Buffer size in MiB
 constexpr std::uint32_t kDefaultAverageLoopCount = 3;
+constexpr std::size_t kCeLatencyBufferSizeBytes = 4 * sizeof(unsigned int);  // 16 bytes, matching p2pBandwidthLatencyTest
+constexpr std::uint64_t kDefaultCeLatencyLoopCount = 100;
 constexpr std::int64_t kDefaultTargetPairs = -1;      // -1 means all pairs
 
 // Minimum number of run-to-run samples (averageLoopCount) required before the
@@ -38,6 +41,7 @@ struct TestSettings {
     // Buffer and loop configuration (sizes in MiB, counts are iterations)
     std::uint64_t bufferSizeMiB = kDefaultBufferSizeMiB;
     std::uint64_t loopCount = kDefaultLoopCount;
+    bool loopCountSpecified = false;
     std::uint32_t averageLoopCount = kDefaultAverageLoopCount;
 
     // Multinode configuration

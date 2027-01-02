@@ -423,4 +423,22 @@ class MemPtrChaseOperation : public MemoryOperation {
     unsigned int smCount;
 };
 
+struct CeLatencyResult {
+    double latencyNs = 0.0;
+    std::string error;
+    bool ok() const { return error.empty(); }
+};
+
+class MemLatencyCEOperation : public MemoryOperation {
+ public:
+    explicit MemLatencyCEOperation(unsigned long long loopCount, StreamSyncFunc streamSync = nullptr);
+    ~MemLatencyCEOperation() = default;
+
+    CeLatencyResult doLatencyCE(const MemcpyBuffer &srcBuffer, const MemcpyBuffer &dstBuffer);
+
+ private:
+    unsigned long long loopCount;
+    std::shared_ptr<NodeHelper> nodeHelper;
+};
+
 #endif  // MEMCPY_H_

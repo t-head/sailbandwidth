@@ -19,7 +19,7 @@ sailbandwidth organizes measurements around the following transfer patterns:
 | D2D | Device to device transfers between peer PPUs |
 | Host-to-all / all-to-host | One host driving, or being driven by, all devices in parallel |
 | All-to-one / one-to-all | All peers transferring with one device at once (N:1), or one device with all peers at once (1:N) |
-| Latency | Pointer-chase latency for host–device and device–device access |
+| Latency | Pointer-chase (SM) latency for host–device and device–device access, and CE peer-copy latency for device–device access |
 
 H2D, D2H and D2D measure one pair at a time by default. Multinode CE/SM D2D tests can
 overlap independent pairs with the [concurrent pair schedule](#concurrent-pair-schedule).
@@ -32,7 +32,7 @@ Each bandwidth pattern is available over two copy paths:
   occupying SM compute resources. This is the preferred path for bulk data movement on supported
   PPU systems.
 - **Streaming Multiprocessor (SM)**, also called kernel copy — transfers performed by a copy kernel
-  running on the PPU SMs. This is also the path used for latency measurements.
+  running on the PPU SMs. This is used for pointer-chase latency measurements; `device_to_device_latency_ce` uses the CE path.
 
 Device-to-device transfers may be unidirectional or bidirectional, and read- or write-initiated.
 
@@ -88,6 +88,7 @@ Copy Engine (CE):
 | `all_to_one_write_ce`, `all_to_one_read_ce` | All peers transfer with one device simultaneously; the aggregate bandwidth at that device is reported |
 | `one_to_all_write_ce`, `one_to_all_read_ce` | One device transfers with all peers simultaneously; the aggregate bandwidth at that device is reported |
 | `device_local_copy` | Copy between two buffers local to the same device |
+| `device_to_device_latency_ce` | Unidirectional CE peer-copy latency for device → device access (16-byte payload, default 100 copies per sample) |
 
 Streaming Multiprocessor (SM): the SM counterparts of the host–device and peer-to-peer CE testcases above, plus the following device-local and latency testcases:
 
@@ -99,7 +100,7 @@ Streaming Multiprocessor (SM): the SM counterparts of the host–device and peer
 | `host_device_latency_sm` | Pointer-chase latency for device access to host memory |
 | `device_to_device_latency_sm` | Pointer-chase latency for device ↔ device access |
 
-Latency testcases use a pointer-chase kernel over a fixed 2 MiB buffer; `--bufferSize` is ignored.
+SM latency testcases use a pointer-chase kernel over a fixed 2 MiB buffer, and CE latency testcases (`device_to_device_latency_ce`, `multinode_device_to_device_latency_ce`) measure unidirectional 16-byte DMA copies (default 100 copies per sample); `--bufferSize` is ignored for latency testcases.
 
 ## Usage
 
@@ -256,8 +257,8 @@ Build the multinode version:
 
 Multinode runs require MPI and a configured PTG-IMEX service with the corresponding channels created.
 Multinode testcases carry the `multinode` prefix and cover device-to-device transfers (read/write,
-unidirectional/bidirectional, over both CE and SM), device-to-device pointer-chase latency over SM
-(`multinode_device_to_device_latency_sm`), as well as all-to-one and all-from-one
+unidirectional/bidirectional, over both CE and SM), device-to-device latency over SM and CE
+(`multinode_device_to_device_latency_sm`, `multinode_device_to_device_latency_ce`), as well as all-to-one and all-from-one
 aggregation over SM.
 
 Run on a single node for local testing:
@@ -381,6 +382,7 @@ For a single-node run, `--pair` applies to:
 - `device_to_device_memcpy_*`
 - `device_to_device_bidirectional_memcpy_*`
 - `device_to_device_latency_sm`
+- `device_to_device_latency_ce`
 
 Pass both UUIDs directly. The matrix output will show only the row/column entries for those two devices; all other pairs are skipped.
 
@@ -416,6 +418,7 @@ For a multi-node run, `--pair` applies to:
 - `multinode_device_to_device_memcpy_*`
 - `multinode_device_to_device_bidirectional_memcpy_*`
 - `multinode_device_to_device_latency_sm`
+- `multinode_device_to_device_latency_ce`
 
 For multinode tests, run with exactly 2 MPI ranks (one per PPU). Each rank's UUID must be the PPU that rank will use. A hostfile pointing to the two nodes of interest must already be configured for MPI.
 
@@ -441,7 +444,8 @@ COEFFICIENT_OF_VARIATION multinode_device_to_device_memcpy_write_ce 0.00
 
 ## Concurrent Pair Schedule
 
-Use `--maxConcurrentPairs` for multinode CE/SM D2D bandwidth and `multinode_device_to_device_latency_sm`
+Use `--maxConcurrentPairs` for multinode CE/SM D2D bandwidth, `multinode_device_to_device_latency_sm`,
+and `multinode_device_to_device_latency_ce`
 tests on independent links in one ICN domain. Use one rank per PPU and pass the same arguments to
 all ranks. Concurrent bandwidth runs require fabric handles and mapped host memory.
 

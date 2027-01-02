@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <mpi.h>
 #include "multinode_memcpy.h"
+#include "multinode_pairs/pair_sample.h"
 
 namespace {
 int getMultinodeReadCeSplitCount() {
@@ -404,6 +405,80 @@ void MultinodeDeviceToDeviceLatencySM::run(unsigned long long size, unsigned lon
 
     latencyValues.dataFlow = "column -> row";
     output->addTestcaseResults(latencyValues, "Device to Device Latency SM PPU(row) <-> PPU(column) (ns)");
+}
+
+// ============================================================================
+// MultinodeDeviceToDeviceLatencyCE
+// ============================================================================
+
+FilterResult MultinodeDeviceToDeviceLatencyCE::filter() {
+    auto r = Testcase::filterHasMultiplePPUsMultinode();
+    if (!r) return r;
+    if (gSettings.targetNumPairs == 0) return FilterResult::pass();
+    return Testcase::filterFabricHandle();
+}
+
+void MultinodeDeviceToDeviceLatencyCE::run(unsigned long long size, unsigned long long loopCount) {
+    PeerValueMatrix<double> latencyValues(worldSize, worldSize, key, gSettings.perfFormatter, LATENCY);
+    if (gSettings.isConcurrentPairSchedule()) {
+        runConcurrentPairs(size, loopCount, latencyValues);
+        latencyValues.dataFlow = "row -> column";
+        output->addTestcaseResults(latencyValues, "Device to Device Latency CE PPU(row) -> PPU(column) (ns)");
+        return;
+    }
+
+    const auto pairs = generateTestPairs(worldSize, gSettings.targetNumPairs);
+    if (worldRank == 0) {
+        VERBOSE << "\tConfig: payload=" << size << " B, repeat=" << loopCount
+                << ", samples=" << gSettings.averageLoopCount << "\n";
+    }
+
+    if (!pairs.empty()) {
+        HGGC_ASSERT(hggcSetDevice(localDevice));
+        MemLatencyCEOperation latencyOp(loopCount, multinodeStreamSync);
+        for (const auto &pair : pairs) {
+            const int srcRank = pair.first;
+            const int peerRank = pair.second;
+            std::string pairError;
+            double latencyNs = 0.0;
+            {
+                MultinodeDeviceBufferUnicast dstBuffer(size, peerRank);
+                CeLatencyResult result;
+                if (worldRank == srcRank) {
+                    MultinodeDeviceBufferLocal srcBuffer(size, srcRank);
+                    result = latencyOp.doLatencyCE(srcBuffer, dstBuffer);
+                    latencyNs = result.latencyNs;
+                }
+                int failed = (worldRank == srcRank && !result.ok()) ? 1 : 0;
+                ASSERT(MPI_Bcast(&failed, 1, MPI_INT, srcRank, MPI_COMM_WORLD) == MPI_SUCCESS);
+                if (failed) {
+                    unsigned long long len = (worldRank == srcRank) ? result.error.size() : 0;
+                    ASSERT(MPI_Bcast(&len, 1, MPI_UNSIGNED_LONG_LONG, srcRank, MPI_COMM_WORLD) == MPI_SUCCESS);
+                    pairError.resize(static_cast<size_t>(len));
+                    if (len > 0) {
+                        if (worldRank == srcRank) {
+                            pairError = result.error;
+                        }
+                        ASSERT(MPI_Bcast(pairError.data(), static_cast<int>(len), MPI_CHAR, srcRank, MPI_COMM_WORLD) == MPI_SUCCESS);
+                    }
+                } else {
+                    ASSERT(MPI_Bcast(&latencyNs, 1, MPI_DOUBLE, srcRank, MPI_COMM_WORLD) == MPI_SUCCESS);
+                }
+            }
+            // Throw only after dstBuffer finishes collective teardown cleanly on every rank.
+            if (!pairError.empty()) {
+                throw CoordinatedPairError(pairError);
+            }
+            latencyValues.value(srcRank, peerRank) = latencyNs;
+            if (worldRank == 0) {
+                VERBOSE << "\tPair " << srcRank << " -> " << peerRank << ": "
+                        << std::fixed << std::setprecision(2) << latencyNs << " ns\n";
+            }
+        }
+    }
+
+    latencyValues.dataFlow = "row -> column";
+    output->addTestcaseResults(latencyValues, "Device to Device Latency CE PPU(row) -> PPU(column) (ns)");
 }
 
 void MultinodeBroadcastOneToAllSM::run(unsigned long long size, unsigned long long loopCount) {

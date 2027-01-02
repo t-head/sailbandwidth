@@ -585,6 +585,33 @@ class DeviceToDeviceLatencyTMA: public Testcase {
     }
 };
 
+// Device to Device CE Latency using hgMemcpyPeerAsync
+class DeviceToDeviceLatencyCE: public Testcase {
+ public:
+    DeviceToDeviceLatencyCE() : Testcase("device_to_device_latency_ce",
+            "\tMeasures unidirectional Copy Engine (CE) latency between each pair of accessible peers\n"
+            "\tusing hgMemcpyPeerAsync with a 16-byte payload (default 100 copies per sample).\n"
+            "\t--bufferSize flag is ignored") {}
+    virtual ~DeviceToDeviceLatencyCE() {}
+    void run(unsigned long long size, unsigned long long loopCount) override;
+    FilterResult filter() override {
+        if (hasPpuPair() && ppuPairDev0 >= 0 && ppuPairDev1 >= 0) {
+            int canAccess01 = 0;
+            int canAccess10 = 0;
+            HG_ASSERT(hgDeviceCanAccessPeer(&canAccess01, ppuPairDev0, ppuPairDev1));
+            HG_ASSERT(hgDeviceCanAccessPeer(&canAccess10, ppuPairDev1, ppuPairDev0));
+            if (!canAccess01 && !canAccess10) {
+                return FilterResult::waive("selected PPU pair is not peer-accessible");
+            }
+            return FilterResult::pass();
+        }
+        if (deviceCount > 0 && gSettings.testLocalCopy && !hasPpuPair()) {
+            return FilterResult::pass();
+        }
+        return Testcase::filterHasAccessiblePeerPairs();
+    }
+};
+
 #ifdef MULTINODE
 // Multinode device-to-device transfer test (CE/SM/TMA) - Read/Write
 class MultinodeDeviceToDeviceTransfer : public Testcase {
@@ -683,6 +710,21 @@ class MultinodeDeviceToDeviceLatencySM : public Testcase {
 
  private:
     void runConcurrentPairs(unsigned long long size, PeerValueMatrix<double> &latencyValues);
+};
+
+class MultinodeDeviceToDeviceLatencyCE : public Testcase {
+ public:
+    MultinodeDeviceToDeviceLatencyCE() : Testcase("multinode_device_to_device_latency_ce",
+            "\tMeasures unidirectional Copy Engine (CE) latency between each pair of accessible peers across MPI ranks\n"
+            "\tusing hgMemcpyAsync over fabric memory with a 16-byte payload (default 100 copies per sample).\n"
+            "\t--bufferSize flag is ignored") {}
+    virtual ~MultinodeDeviceToDeviceLatencyCE() {}
+    PairScheduleMode supportedPairSchedule() const override { return PairScheduleMode::Concurrent; }
+    void run(unsigned long long size, unsigned long long loopCount) override;
+    FilterResult filter() override;
+
+ private:
+    void runConcurrentPairs(unsigned long long size, unsigned long long loopCount, PeerValueMatrix<double> &latencyValues);
 };
 
 class MultinodeBroadcastOneToAllSM: public Testcase {
